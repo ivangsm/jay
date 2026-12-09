@@ -8,6 +8,15 @@ section here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions are [SemVer](https://semver.org/).
 
+## [1.0.1] - 2026-12-09
+
+### Performance & Observability
+
+- **Hot-path caching for S3 auth, buckets, and policies.** Cached decoded AES-GCM AEAD, SigV4/Presigned tokens, account active status, public bucket flags, and compiled bucket policies, and eliminated duplicate `bbolt.View` bucket lookups per HTTP request.
+- **bbolt & GC tuning.** Enabled `bolt.FreelistMapType` and added a 5s cooldown coalescing burst deletion notifications in background GC.
+- **Latency & native connection metrics.** Added Prometheus histograms (`jay_request_duration_seconds`) by transport and operation plus native TCP connection/rejection metrics, and lowered routine S3 `2xx`/`3xx` access logs to `Debug`.
+- **Dependencies.** Updated `bbolt` (`v1.5.1`), `golang.org/x/crypto` (`v0.60.0`), and documentation site packages.
+
 ## [1.0.0] - 2026-11-05
 
 ### Highlights
