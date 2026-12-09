@@ -83,22 +83,28 @@ func (h *Handler) withLogging(next http.HandlerFunc) http.HandlerFunc {
 		// that most needs an access line. withRecover normally absorbs the
 		// panic first; the defer also covers its own re-panic path.
 		defer func() {
-			// remote_ip is the key the pre-auth rate limiter buckets by, so
-			// without it a 429 names no one and JAY_TRUST_PROXY_HEADERS cannot
-			// be verified from the outside. It is derived exactly like the
-			// limiter derives it, from the same function, so the log cannot
-			// disagree with the decision.
-			//
-			// The token is NOT logged: withAuth resolves it further down the
-			// chain, into a context this middleware never sees, and hoisting
-			// it back out would take a shared mutable pointer across the chain.
-			h.log.Info("request",
+			status := sw.Status()
+			dur := time.Since(start)
+			if h.metrics != nil {
+				h.metrics.ObserveRequestDuration("s3", s3OpFromRequest(r), dur)
+			}
+			// Lower 2xx/3xx access logs to Debug so stdout JSON isn't flooded
+			// under load; keep Warn for 4xx or slow requests (>= 1s) and
+			// Error for 5xx.
+			level := slog.LevelDebug
+			switch {
+			case status >= http.StatusInternalServerError:
+				level = slog.LevelError
+			case status >= http.StatusBadRequest || dur >= time.Second:
+				level = slog.LevelWarn
+			}
+			h.log.Log(r.Context(), level, "request",
 				slog.String("request_id", requestIDFromContext(r.Context())),
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
 				slog.String("remote_ip", clientIP(r, h.trustProxyHeaders)),
-				slog.Int("status", sw.Status()),
-				slog.Duration("duration", time.Since(start)),
+				slog.Int("status", status),
+				slog.Duration("duration", dur),
 			)
 		}()
 		next(sw, r)
@@ -180,18 +186,26 @@ func responseStarted(w http.ResponseWriter) bool {
 // inherits both by calling requireAuth, which it must do anyway to obtain the
 // token.
 func (h *Handler) requireAuth(r *http.Request, w http.ResponseWriter, action, bucketName, objectKey string) (*meta.Token, bool) {
+	token, _, ok := h.requireAuthBucket(r, w, action, bucketName, objectKey)
+	return token, ok
+}
+
+// requireAuthBucket behaves like requireAuth and also returns the *meta.Bucket
+// resolved during cross-account authorization (nil for public-read anonymous
+// requests, account-wide operations, or when the bucket does not exist).
+func (h *Handler) requireAuthBucket(r *http.Request, w http.ResponseWriter, action, bucketName, objectKey string) (*meta.Token, *meta.Bucket, bool) {
 	token := tokenFromContext(r.Context())
 
 	// For read operations on public buckets, allow without token
 	if token == nil {
 		if (action == meta.ActionObjectGet || action == meta.ActionObjectList) && h.auth.IsPublicRead(bucketName) {
-			return nil, true
+			return nil, nil, true
 		}
 		if h.metrics != nil {
 			h.metrics.AuthFailures.Add(1)
 		}
 		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Authentication required", r.URL.Path)
-		return nil, false
+		return nil, nil, false
 	}
 
 	if err := h.auth.Authorize(token, action, bucketName, objectKey); err != nil {
@@ -199,19 +213,20 @@ func (h *Handler) requireAuth(r *http.Request, w http.ResponseWriter, action, bu
 			h.metrics.AuthFailures.Add(1)
 		}
 		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
-		return nil, false
+		return nil, nil, false
 	}
 
-	if !h.authorizeBucketAccess(r, w, token, action, bucketName, objectKey) {
-		return nil, false
+	bucket, ok := h.authorizeBucketAccess(r, w, token, action, bucketName, objectKey)
+	if !ok {
+		return nil, nil, false
 	}
 
-	return token, true
+	return token, bucket, true
 }
 
 // authorizeBucketAccess resolves the named bucket and applies the cross-account
-// gate. Reports whether the request may proceed; writes the error response when
-// it may not.
+// gate. Reports the resolved bucket (if any) and whether the request may proceed;
+// writes the error response when it may not.
 //
 // A bucket that does not exist is NOT refused here: CreateBucket arrives with
 // nothing to own, and every other handler answers its own 404 a few lines
@@ -220,24 +235,27 @@ func (h *Handler) requireAuth(r *http.Request, w http.ResponseWriter, action, bu
 func (h *Handler) authorizeBucketAccess(
 	r *http.Request, w http.ResponseWriter,
 	token *meta.Token, action, bucketName, objectKey string,
-) bool {
+) (*meta.Bucket, bool) {
 	if bucketName == "" {
 		// Account-wide operation (ListBuckets); there is no bucket to own.
-		return true
+		return nil, true
 	}
 
 	bucket, err := h.db.GetBucket(bucketName)
 	if err != nil {
 		if errors.Is(err, meta.ErrBucketNotFound) {
-			return true
+			return nil, true
 		}
 		h.log.Error("authorize bucket access: get bucket", "err", err, "bucket", bucketName)
 		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError,
 			"Internal error", r.URL.Path)
-		return false
+		return nil, false
 	}
 
-	return h.authorizeLoadedBucket(r, w, token, bucket, action, objectKey)
+	if !h.authorizeLoadedBucket(r, w, token, bucket, action, objectKey) {
+		return nil, false
+	}
+	return bucket, true
 }
 
 // authorizeLoadedBucket applies the cross-account gate to a bucket the caller
@@ -270,4 +288,43 @@ var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
 
 func sanitizeHeaderValue(v string) string {
 	return headerSanitizer.Replace(v)
+}
+
+func s3OpFromRequest(r *http.Request) string {
+	trimmed := strings.Trim(r.URL.Path, "/")
+	if trimmed == "" {
+		if r.Method == http.MethodGet {
+			return "list_buckets"
+		}
+		return "other"
+	}
+	hasKey := strings.Contains(trimmed, "/")
+	if !hasKey {
+		switch r.Method {
+		case http.MethodGet:
+			return "list_objects"
+		case http.MethodPut:
+			return "create_bucket"
+		case http.MethodDelete:
+			return "delete_bucket"
+		case http.MethodHead:
+			return "head_bucket"
+		default:
+			return "other"
+		}
+	}
+	switch r.Method {
+	case http.MethodPut:
+		return "put_object"
+	case http.MethodGet:
+		return "get_object"
+	case http.MethodHead:
+		return "head_object"
+	case http.MethodDelete:
+		return "delete_object"
+	case http.MethodPost:
+		return "multipart_or_batch"
+	default:
+		return "other"
+	}
 }

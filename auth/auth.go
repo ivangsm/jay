@@ -40,6 +40,19 @@ var (
 
 const authCacheTTL = 5 * time.Minute
 
+// accountCacheTTL bounds how long an active/suspended account status is cached
+// in memory. Account mutations (CreateAccount) also trigger immediate eviction
+// via meta.DB.SetAccountInvalidateHook.
+const accountCacheTTL = 10 * time.Second
+
+// bucketPublicCacheTTL bounds how long IsPublicRead caches a bucket's
+// public-read status for unauthenticated requests.
+const bucketPublicCacheTTL = 5 * time.Second
+
+// policyCacheMax caps the compiled BucketPolicy cache so arbitrary policies
+// cannot grow memory without bound.
+const policyCacheMax = 1024
+
 // authFailCacheTTL is how long a failed bcrypt comparison is remembered.
 //
 // bcrypt costs ~60-100ms of CPU per attempt, so replaying the same bad
@@ -66,23 +79,49 @@ type authFailEntry struct {
 	deadline time.Time
 }
 
+type accountCacheEntry struct {
+	err       error
+	expiresAt time.Time
+}
+
+type publicBucketEntry struct {
+	public    bool
+	expiresAt time.Time
+}
+
+var (
+	policyCacheMu sync.RWMutex
+	policyCache   = make(map[[32]byte]*BucketPolicy)
+)
+
 // Auth handles authentication and authorization.
 type Auth struct {
-	db        *meta.DB
-	mu        sync.RWMutex
-	cache     map[[32]byte]authCacheEntry
-	failCache map[[32]byte]authFailEntry
-	tokenKeys map[string]map[[32]byte]struct{} // tokenID → set of cache keys (positive + negative)
+	db                *meta.DB
+	mu                sync.RWMutex
+	cache             map[[32]byte]authCacheEntry
+	sigV4Cache        map[string]authCacheEntry
+	failCache         map[[32]byte]authFailEntry
+	tokenKeys         map[string]map[[32]byte]struct{} // tokenID → set of cache keys (positive + negative)
+	accountCache      map[string]accountCacheEntry
+	publicBucketCache map[string]publicBucketEntry
 }
 
 // New creates an Auth instance.
 func New(db *meta.DB) *Auth {
-	return &Auth{
-		db:        db,
-		cache:     make(map[[32]byte]authCacheEntry),
-		failCache: make(map[[32]byte]authFailEntry),
-		tokenKeys: make(map[string]map[[32]byte]struct{}),
+	a := &Auth{
+		db:                db,
+		cache:             make(map[[32]byte]authCacheEntry),
+		sigV4Cache:        make(map[string]authCacheEntry),
+		failCache:         make(map[[32]byte]authFailEntry),
+		tokenKeys:         make(map[string]map[[32]byte]struct{}),
+		accountCache:      make(map[string]accountCacheEntry),
+		publicBucketCache: make(map[string]publicBucketEntry),
 	}
+	if db != nil {
+		db.SetAccountInvalidateHook(a.InvalidateAccount)
+		db.SetBucketInvalidateHook(a.InvalidateBucket)
+	}
+	return a
 }
 
 // cacheKey produces a SHA-256 hash of tokenID:secret for cache lookup.
@@ -95,6 +134,7 @@ func cacheKey(tokenID, secret string) [32]byte {
 func (a *Auth) InvalidateToken(tokenID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.sigV4Cache, tokenID)
 	if keys, ok := a.tokenKeys[tokenID]; ok {
 		for k := range keys {
 			delete(a.cache, k)
@@ -102,6 +142,22 @@ func (a *Auth) InvalidateToken(tokenID string) {
 		}
 		delete(a.tokenKeys, tokenID)
 	}
+}
+
+// InvalidateAccount removes cached account status for accountID so account
+// suspension or reactivation takes effect immediately.
+func (a *Auth) InvalidateAccount(accountID string) {
+	a.mu.Lock()
+	delete(a.accountCache, accountID)
+	a.mu.Unlock()
+}
+
+// InvalidateBucket removes cached public-read status for bucketName so
+// visibility changes or bucket deletion take effect immediately.
+func (a *Auth) InvalidateBucket(bucketName string) {
+	a.mu.Lock()
+	delete(a.publicBucketCache, bucketName)
+	a.mu.Unlock()
 }
 
 // rememberKey associates a cache key with its token ID so InvalidateToken can
@@ -206,7 +262,7 @@ func (a *Auth) validateToken(tokenID, secret string) (*meta.Token, error) {
 		// Account status must be re-checked on every request: suspending an
 		// account has to take effect immediately, not after authCacheTTL. This
 		// is an O(1) bbolt View, orders of magnitude cheaper than bcrypt.
-		if err := a.checkAccountActive(entry.token.AccountID); err != nil {
+		if err := a.CheckAccountActive(entry.token.AccountID); err != nil {
 			return nil, err
 		}
 		return entry.token, nil
@@ -237,7 +293,7 @@ func (a *Auth) validateToken(tokenID, secret string) (*meta.Token, error) {
 	}
 
 	// Verify account exists and is active
-	if err := a.checkAccountActive(token.AccountID); err != nil {
+	if err := a.CheckAccountActive(token.AccountID); err != nil {
 		return nil, err
 	}
 
@@ -253,18 +309,69 @@ func (a *Auth) validateToken(tokenID, secret string) (*meta.Token, error) {
 	return token, nil
 }
 
-// checkAccountActive verifies the owning account still exists and is active.
+// GetTokenCached retrieves a token by ID using a short-TTL in-memory cache
+// (evicted immediately via InvalidateToken). Unlike validateToken's Bearer
+// cache, this preserves SecretKey for SigV4 HMAC verification.
+func (a *Auth) GetTokenCached(tokenID string) (*meta.Token, error) {
+	now := time.Now()
+	a.mu.RLock()
+	entry, hit := a.sigV4Cache[tokenID]
+	hit = hit && now.Before(entry.expiresAt)
+	a.mu.RUnlock()
+
+	if hit {
+		if entry.token.Status == "revoked" {
+			return nil, ErrTokenRevoked
+		}
+		if entry.token.ExpiresAt != nil && now.After(*entry.token.ExpiresAt) {
+			return nil, ErrTokenExpired
+		}
+		return entry.token, nil
+	}
+
+	token, err := a.db.GetToken(tokenID)
+	if err != nil {
+		return nil, err
+	}
+	if token.Status == "revoked" {
+		return nil, ErrTokenRevoked
+	}
+	if token.ExpiresAt != nil && now.After(*token.ExpiresAt) {
+		return nil, ErrTokenExpired
+	}
+	cached := *token
+	a.mu.Lock()
+	a.sigV4Cache[tokenID] = authCacheEntry{token: &cached, expiresAt: now.Add(authCacheTTL)}
+	a.mu.Unlock()
+	return token, nil
+}
+
+// CheckAccountActive verifies the owning account still exists and is active,
+// using a short-TTL in-memory cache backed by SetAccountInvalidateHook.
 // Returns ErrInvalidCredentials when the account is gone and ErrAccessDenied
 // when it is suspended.
-func (a *Auth) checkAccountActive(accountID string) error {
+func (a *Auth) CheckAccountActive(accountID string) error {
+	now := time.Now()
+	a.mu.RLock()
+	entry, hit := a.accountCache[accountID]
+	hit = hit && now.Before(entry.expiresAt)
+	a.mu.RUnlock()
+	if hit {
+		return entry.err
+	}
+
+	var resErr error
 	account, err := a.db.GetAccount(accountID)
 	if err != nil {
-		return ErrInvalidCredentials
+		resErr = ErrInvalidCredentials
+	} else if account.Status != "active" {
+		resErr = ErrAccessDenied
 	}
-	if account.Status != "active" {
-		return ErrAccessDenied
-	}
-	return nil
+
+	a.mu.Lock()
+	a.accountCache[accountID] = accountCacheEntry{err: resErr, expiresAt: now.Add(accountCacheTTL)}
+	a.mu.Unlock()
+	return resErr
 }
 
 // Authorize checks if the token has permission for the given action on the bucket/key.
@@ -383,21 +490,47 @@ func ParsePolicy(policyJSON jsontext.Value) (*BucketPolicy, error) {
 	if len(policyJSON) == 0 {
 		return nil, nil
 	}
+	key := sha256.Sum256(policyJSON)
+	policyCacheMu.RLock()
+	if cached, ok := policyCache[key]; ok {
+		policyCacheMu.RUnlock()
+		return cached, nil
+	}
+	policyCacheMu.RUnlock()
+
 	var policy BucketPolicy
 	if err := jsonv2.Unmarshal(policyJSON, &policy, jsonx.Lenient); err != nil {
 		return nil, err
 	}
 	policy.Compile()
+
+	policyCacheMu.Lock()
+	if len(policyCache) >= policyCacheMax {
+		policyCache = make(map[[32]byte]*BucketPolicy)
+	}
+	policyCache[key] = &policy
+	policyCacheMu.Unlock()
 	return &policy, nil
 }
 
 // IsPublicRead checks if a bucket is publicly readable.
 func (a *Auth) IsPublicRead(bucketName string) bool {
-	b, err := a.db.GetBucket(bucketName)
-	if err != nil {
-		return false
+	now := time.Now()
+	a.mu.RLock()
+	entry, hit := a.publicBucketCache[bucketName]
+	hit = hit && now.Before(entry.expiresAt)
+	a.mu.RUnlock()
+	if hit {
+		return entry.public
 	}
-	return b.Visibility == meta.VisibilityPublicRead
+
+	b, err := a.db.GetBucket(bucketName)
+	pub := err == nil && b.Visibility == meta.VisibilityPublicRead
+
+	a.mu.Lock()
+	a.publicBucketCache[bucketName] = publicBucketEntry{public: pub, expiresAt: now.Add(bucketPublicCacheTTL)}
+	a.mu.Unlock()
+	return pub
 }
 
 // HashSecret hashes a secret for storage using bcrypt.

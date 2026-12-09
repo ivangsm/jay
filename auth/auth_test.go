@@ -1377,3 +1377,51 @@ func TestVerifyPayloadHash_EmptyBody(t *testing.T) {
 		t.Errorf("empty body must hash to the empty sha256: %v", err)
 	}
 }
+
+func TestGetTokenCached_And_InvalidateToken(t *testing.T) {
+	db := openTestDB(t)
+	_, _ = seedToken(t, db, "sigv4-cache-tok", "sigv4-secret", []string{"*"})
+	a := New(db)
+	db.SetTokenInvalidateHook(a.InvalidateToken)
+
+	tok, err := a.GetTokenCached("sigv4-cache-tok")
+	if err != nil || tok.SecretKey != "sigv4-secret" {
+		t.Fatalf("first GetTokenCached: tok=%+v err=%v", tok, err)
+	}
+
+	a.mu.RLock()
+	_, cached := a.sigV4Cache["sigv4-cache-tok"]
+	a.mu.RUnlock()
+	if !cached {
+		t.Fatal("expected token in sigV4Cache")
+	}
+
+	if err := db.RevokeToken("sigv4-cache-tok"); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	a.mu.RLock()
+	_, stillCached := a.sigV4Cache["sigv4-cache-tok"]
+	a.mu.RUnlock()
+	if stillCached {
+		t.Fatal("expected RevokeToken hook to evict sigV4Cache")
+	}
+
+	if _, err := a.GetTokenCached("sigv4-cache-tok"); !errors.Is(err, ErrTokenRevoked) && err == nil {
+		t.Fatalf("expected error for revoked token, got nil")
+	}
+}
+
+func TestParsePolicy_Cached(t *testing.T) {
+	raw := []byte(`{"statements":[{"effect":"allow","actions":["object:get"],"subjects":["*"]}]}`)
+	p1, err := ParsePolicy(raw)
+	if err != nil {
+		t.Fatalf("ParsePolicy 1: %v", err)
+	}
+	p2, err := ParsePolicy(raw)
+	if err != nil {
+		t.Fatalf("ParsePolicy 2: %v", err)
+	}
+	if p1 != p2 {
+		t.Fatal("expected ParsePolicy to return cached *BucketPolicy pointer")
+	}
+}

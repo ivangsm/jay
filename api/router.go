@@ -260,7 +260,7 @@ func (h *Handler) withPresigned(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if h.signingSecret != "" && r.URL.Query().Get("X-Jay-Token") != "" && r.Header.Get("Authorization") == "" {
-			token, err := validatePresignedRequest(r, h.signingSecret, h.db)
+			token, err := validatePresignedRequest(r, h.signingSecret, h.auth)
 			if err != nil {
 				h.rejectPresigned(w, r)
 				return

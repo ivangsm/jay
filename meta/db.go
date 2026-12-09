@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"crypto/cipher"
 	"fmt"
 	"io"
 	"os"
@@ -35,11 +36,14 @@ type DB struct {
 	kekMu  sync.RWMutex
 	kekSet bool
 	kek    [32]byte
+	aead   cipher.AEAD
 
-	hookMu              sync.RWMutex
-	tokenInvalidateHook func(tokenID string)
-	deletionHook        func()
-	decodeFailureHook   func(bucket, key string)
+	hookMu                sync.RWMutex
+	tokenInvalidateHook   func(tokenID string)
+	accountInvalidateHook func(accountID string)
+	bucketInvalidateHook  func(bucketName string)
+	deletionHook          func()
+	decodeFailureHook     func(bucket, key string)
 }
 
 // Open opens or creates the bbolt database at the given path.
@@ -49,7 +53,10 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("meta: create dir: %w", err)
 	}
 
-	b, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: 1 * time.Second})
+	b, err := bolt.Open(path, 0o600, &bolt.Options{
+		Timeout:      1 * time.Second,
+		FreelistType: bolt.FreelistMapType,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("meta: open db: %w", err)
 	}

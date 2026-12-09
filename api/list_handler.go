@@ -10,22 +10,25 @@ import (
 
 // handleListObjectsV2 handles GET /<bucket>?list-type=2
 func (h *Handler) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bucketName string) {
-	_, ok := h.requireAuth(r, w, meta.ActionObjectList, bucketName, "")
+	_, bucket, ok := h.requireAuthBucket(r, w, meta.ActionObjectList, bucketName, "")
 	if !ok {
 		return
 	}
 
-	bucket, err := h.db.GetBucket(bucketName)
-	if err != nil {
-		if errors.Is(err, meta.ErrBucketNotFound) {
-			writeS3Error(w, r, http.StatusNotFound, S3ErrNoSuchBucket,
-				"Bucket not found", "/"+bucketName)
+	if bucket == nil {
+		var err error
+		bucket, err = h.db.GetBucket(bucketName)
+		if err != nil {
+			if errors.Is(err, meta.ErrBucketNotFound) {
+				writeS3Error(w, r, http.StatusNotFound, S3ErrNoSuchBucket,
+					"Bucket not found", "/"+bucketName)
+				return
+			}
+			h.log.Error("get bucket", "err", err)
+			writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError,
+				"Internal error", "/"+bucketName)
 			return
 		}
-		h.log.Error("get bucket", "err", err)
-		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError,
-			"Internal error", "/"+bucketName)
-		return
 	}
 
 	q := r.URL.Query()

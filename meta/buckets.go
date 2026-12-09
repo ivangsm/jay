@@ -239,9 +239,26 @@ func (db *DB) GetBucketByID(id string) (*Bucket, error) {
 	return out, nil
 }
 
+// SetBucketInvalidateHook registers a callback invoked after a bucket's
+// visibility, policy, or existence is mutated.
+func (db *DB) SetBucketInvalidateHook(fn func(bucketName string)) {
+	db.hookMu.Lock()
+	db.bucketInvalidateHook = fn
+	db.hookMu.Unlock()
+}
+
+func (db *DB) fireBucketInvalidate(bucketName string) {
+	db.hookMu.RLock()
+	fn := db.bucketInvalidateHook
+	db.hookMu.RUnlock()
+	if fn != nil {
+		fn(bucketName)
+	}
+}
+
 // DeleteBucket removes a bucket by name. Fails if objects exist in it.
 func (db *DB) DeleteBucket(name string) error {
-	return db.bolt.Update(func(tx *bolt.Tx) error {
+	err := db.bolt.Update(func(tx *bolt.Tx) error {
 		bk := tx.Bucket(bucketBuckets)
 		data := bk.Get([]byte(name))
 		if data == nil {
@@ -287,6 +304,10 @@ func (db *DB) DeleteBucket(name string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		db.fireBucketInvalidate(name)
+	}
+	return err
 }
 
 // ListBuckets returns all buckets, optionally filtered by owner account.
@@ -405,10 +426,14 @@ func (db *DB) UpdateBucketPolicy(name string, policy jsontext.Value) error {
 	if policy != nil && !policy.IsValid() {
 		return fmt.Errorf("meta: %w", ErrInvalidBucketPolicy)
 	}
-	return db.updateRecord(bucketBuckets, name, ErrBucketNotFound, func(b *Bucket) error {
+	err := db.updateRecord(bucketBuckets, name, ErrBucketNotFound, func(b *Bucket) error {
 		b.PolicyJSON = policy
 		return nil
 	})
+	if err == nil {
+		db.fireBucketInvalidate(name)
+	}
+	return err
 }
 
 // UpdateBucketVisibility switches a bucket between private and public-read.
@@ -421,8 +446,12 @@ func (db *DB) UpdateBucketVisibility(name, visibility string) error {
 	if !ValidVisibility(visibility) {
 		return fmt.Errorf("meta: %w, got %q", ErrInvalidVisibility, visibility)
 	}
-	return db.updateRecord(bucketBuckets, name, ErrBucketNotFound, func(b *Bucket) error {
+	err := db.updateRecord(bucketBuckets, name, ErrBucketNotFound, func(b *Bucket) error {
 		b.Visibility = visibility
 		return nil
 	})
+	if err == nil {
+		db.fireBucketInvalidate(name)
+	}
+	return err
 }

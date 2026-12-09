@@ -293,8 +293,10 @@ func (s *Server) acceptLoop() {
 			continue
 		}
 		s.active.Add(1)
+		s.metrics.AddNativeActiveConnections(1)
 		s.wg.Go(func() {
 			defer s.active.Add(-1)
+			defer s.metrics.AddNativeActiveConnections(-1)
 			defer s.untrackConn(conn)
 			s.handleConn(conn)
 		})
@@ -315,6 +317,7 @@ func (s *Server) acceptLoop() {
 // before HandshakeServerBusy existed, instead of letting the flood spend the
 // fds the connection cap protects.
 func (s *Server) rejectBusy(conn net.Conn) {
+	s.metrics.RecordNativeConnectionRejected()
 	select {
 	case s.busySlots <- struct{}{}:
 	default:
@@ -620,9 +623,12 @@ func (h *connHandler) handleOneRequest() (err error) {
 		dataLen:  dataLen,
 	}
 
+	dispatchStart := time.Now()
 	if err := h.dispatch(req); err != nil {
+		h.metrics.ObserveRequestDuration("native", nativeOpLabel(op), time.Since(dispatchStart))
 		return err
 	}
+	h.metrics.ObserveRequestDuration("native", nativeOpLabel(op), time.Since(dispatchStart))
 	// Whatever the handler left of the body goes the way drainData says, so
 	// the next header is read from a frame boundary. The handlers that
 	// refuse a body drain it themselves; this also covers a body sent with
@@ -788,4 +794,35 @@ func isConnClosed(err error) bool {
 		return errors.Is(opErr.Err, syscall.ECONNRESET) || errors.Is(opErr.Err, syscall.EPIPE)
 	}
 	return false
+}
+
+func nativeOpLabel(op byte) string {
+	switch op {
+	case OpCreateBucket:
+		return "create_bucket"
+	case OpDeleteBucket:
+		return "delete_bucket"
+	case OpHeadBucket:
+		return "head_bucket"
+	case OpListBuckets:
+		return "list_buckets"
+	case OpPutObject:
+		return "put_object"
+	case OpGetObject, OpGetObjectRange:
+		return "get_object"
+	case OpHeadObject:
+		return "head_object"
+	case OpDeleteObject:
+		return "delete_object"
+	case OpListObjects:
+		return "list_objects"
+	case OpCopyObject:
+		return "copy_object"
+	case OpCreateMultipartUpload, OpUploadPart, OpCompleteMultipart, OpAbortMultipart, OpListParts:
+		return "multipart"
+	case OpPing:
+		return "ping"
+	default:
+		return "other"
+	}
 }

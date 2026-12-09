@@ -84,7 +84,7 @@ func (s *Service) CopyObject(
 	opts CopyOptions,
 	identity Identity,
 ) (*meta.Object, error) {
-	srcBkt, srcObj, err := s.lookupBucketAndObject(srcBucket, srcKey)
+	srcBkt, srcObj, err := s.lookupBucketAndObject(srcBucket, srcKey, nil)
 	if err != nil {
 		return nil, &CopyError{Side: CopySource, Err: err}
 	}

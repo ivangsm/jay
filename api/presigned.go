@@ -116,7 +116,7 @@ func PresignRequest(r *http.Request, signingSecret, tokenID string, ttl time.Dur
 	return nil
 }
 
-func validatePresignedRequest(r *http.Request, signingSecret string, db *meta.DB) (*meta.Token, error) {
+func validatePresignedRequest(r *http.Request, signingSecret string, au *auth.Auth) (*meta.Token, error) {
 	q := r.URL.Query()
 	tokenID := q.Get("X-Jay-Token")
 	expiresStr := q.Get("X-Jay-Expires")
@@ -146,9 +146,15 @@ func validatePresignedRequest(r *http.Request, signingSecret string, db *meta.DB
 		return nil, errors.New("invalid signature")
 	}
 
-	// Load token from db
-	token, err := db.GetToken(tokenID)
+	// Load token from auth cache / db
+	token, err := au.GetTokenCached(tokenID)
 	if err != nil {
+		if errors.Is(err, auth.ErrTokenRevoked) {
+			return nil, errors.New("token is not active")
+		}
+		if errors.Is(err, auth.ErrTokenExpired) {
+			return nil, errors.New("token has expired")
+		}
 		return nil, errors.New("token not found")
 	}
 	if token.Status != "active" {
@@ -160,13 +166,12 @@ func validatePresignedRequest(r *http.Request, signingSecret string, db *meta.DB
 		return nil, errors.New("token has expired")
 	}
 
-	// Check account status
-	account, err := db.GetAccount(token.AccountID)
-	if err != nil {
+	// Check account status via auth cache / db
+	if err := au.CheckAccountActive(token.AccountID); err != nil {
+		if errors.Is(err, auth.ErrAccessDenied) {
+			return nil, errors.New("account is not active")
+		}
 		return nil, errors.New("account not found")
-	}
-	if account.Status != "active" {
-		return nil, errors.New("account is not active")
 	}
 
 	return token, nil

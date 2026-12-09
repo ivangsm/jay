@@ -63,6 +63,10 @@ type Identity struct {
 	// meta.ActionObjectGet). This is what the bucket policy evaluator matches
 	// against — the actions field of policy statements uses the same strings.
 	Action string
+	// Bucket, when non-nil and matching the target bucket name, lets callers
+	// that already resolved the bucket (such as api.requireAuthBucket) skip a
+	// redundant db.GetBucket lookup.
+	Bucket *meta.Bucket
 }
 
 // Service is the transport-agnostic object-operations service.
@@ -189,10 +193,22 @@ func (s *Service) resolveBucket(name string) (*meta.Bucket, error) {
 
 // lookupBucketAndObject loads the bucket and an active object in a single
 // bbolt view transaction, mapping meta errors to the objops-level sentinels.
+// When preloaded is non-nil and matches bucketName, only the object is fetched
+// (a single GetObject instead of GetBucketAndObject).
 // On ErrObjectNotFound the returned bucket is non-nil when the bucket itself
 // does exist; this lets callers authorize an idempotent delete without a
 // second view transaction.
-func (s *Service) lookupBucketAndObject(bucketName, key string) (*meta.Bucket, *meta.Object, error) {
+func (s *Service) lookupBucketAndObject(bucketName, key string, preloaded *meta.Bucket) (*meta.Bucket, *meta.Object, error) {
+	if preloaded != nil && preloaded.Name == bucketName {
+		obj, err := s.db.GetObjectMeta(preloaded.ID, key)
+		if err != nil {
+			if errors.Is(err, meta.ErrObjectNotFound) {
+				return preloaded, nil, ErrObjectNotFound
+			}
+			return nil, nil, err
+		}
+		return preloaded, obj, nil
+	}
 	bucket, obj, err := s.db.GetBucketAndObject(bucketName, key)
 	if err != nil {
 		switch {
@@ -256,9 +272,13 @@ func (s *Service) PutObject(
 	opts PutOptions,
 	identity Identity,
 ) (*meta.Object, error) {
-	bucket, err := s.resolveBucket(bucketName)
-	if err != nil {
-		return nil, err
+	bucket := identity.Bucket
+	if bucket == nil || bucket.Name != bucketName {
+		var err error
+		bucket, err = s.resolveBucket(bucketName)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := s.authorize(bucket, identity, token, key); err != nil {
 		return nil, err
@@ -398,7 +418,7 @@ func (s *Service) GetObject(
 	w io.Writer,
 	identity Identity,
 ) (*meta.Object, error) {
-	bucket, obj, err := s.lookupBucketAndObject(bucketName, key)
+	bucket, obj, err := s.lookupBucketAndObject(bucketName, key, identity.Bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +467,7 @@ func (s *Service) HeadObject(
 	bucketName, key string,
 	identity Identity,
 ) (*meta.Object, error) {
-	bucket, obj, err := s.lookupBucketAndObject(bucketName, key)
+	bucket, obj, err := s.lookupBucketAndObject(bucketName, key, identity.Bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -465,7 +485,7 @@ func (s *Service) DeleteObject(
 	bucketName, key string,
 	identity Identity,
 ) error {
-	bucket, _, err := s.lookupBucketAndObject(bucketName, key)
+	bucket, _, err := s.lookupBucketAndObject(bucketName, key, identity.Bucket)
 	if err != nil && !errors.Is(err, ErrObjectNotFound) {
 		return err
 	}

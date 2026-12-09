@@ -1,9 +1,48 @@
 package maintenance
 
 import (
+	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// DurationBuckets defines the upper bounds (in seconds) for request latency
+// histograms.
+var DurationBuckets = [12]float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
+
+// AtomicGauge is an atomic int64 gauge kept distinct from atomic.Int64
+// counters so reflection-based counter tests only inspect monotonic counters.
+type AtomicGauge struct {
+	v atomic.Int64
+}
+
+// Add atomically adds delta and returns the new value.
+func (g *AtomicGauge) Add(delta int64) int64 { return g.v.Add(delta) }
+
+// Load atomically loads the current gauge value.
+func (g *AtomicGauge) Load() int64 { return g.v.Load() }
+
+type latencyKey struct {
+	transport string
+	op        string
+}
+
+type latencySeries struct {
+	buckets  [len(DurationBuckets) + 1]atomic.Int64
+	count    atomic.Int64
+	sumNanos atomic.Int64
+}
+
+// LatencyHistogramSnapshot is a point-in-time cumulative histogram for a
+// (transport, op) series.
+type LatencyHistogramSnapshot struct {
+	Transport string
+	Op        string
+	Buckets   [len(DurationBuckets)]int64
+	Count     int64
+	SumSec    float64
+}
 
 // Metrics tracks operational counters for observability.
 type Metrics struct {
@@ -48,6 +87,11 @@ type Metrics struct {
 
 	BytesUploaded   atomic.Int64
 	BytesDownloaded atomic.Int64
+
+	NativeConnectionsRejected atomic.Int64
+	NativeActiveConnections   AtomicGauge
+
+	latency sync.Map // latencyKey -> *latencySeries
 }
 
 // NewMetrics creates a new metrics instance.
@@ -94,6 +138,49 @@ func (m *Metrics) RecordPanicRecovered() {
 	m.PanicsRecovered.Add(1)
 }
 
+// RecordNativeConnectionRejected increments the counter of native TCP
+// connections refused due to the connection cap. Nil-safe.
+func (m *Metrics) RecordNativeConnectionRejected() {
+	if m == nil {
+		return
+	}
+	m.NativeConnectionsRejected.Add(1)
+}
+
+// AddNativeActiveConnections adjusts the active native TCP connection gauge.
+// Nil-safe.
+func (m *Metrics) AddNativeActiveConnections(delta int64) {
+	if m == nil {
+		return
+	}
+	m.NativeActiveConnections.Add(delta)
+}
+
+// ObserveRequestDuration records a request duration in the latency histogram
+// for (transport, op). Nil-safe and allocation-free on steady-state paths.
+func (m *Metrics) ObserveRequestDuration(transport, op string, d time.Duration) {
+	if m == nil {
+		return
+	}
+	key := latencyKey{transport: transport, op: op}
+	val, ok := m.latency.Load(key)
+	if !ok {
+		val, _ = m.latency.LoadOrStore(key, &latencySeries{})
+	}
+	s := val.(*latencySeries)
+	sec := d.Seconds()
+	idx := len(DurationBuckets)
+	for i, bound := range DurationBuckets {
+		if sec <= bound {
+			idx = i
+			break
+		}
+	}
+	s.buckets[idx].Add(1)
+	s.count.Add(1)
+	s.sumNanos.Add(d.Nanoseconds())
+}
+
 // Snapshot returns a JSON-serializable snapshot of all metrics.
 func (m *Metrics) Snapshot() MetricsSnapshot {
 	return MetricsSnapshot{
@@ -112,11 +199,44 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		FsyncFailures:      m.FsyncFailures.Load(),
 		ObjectsQuarantined: m.ObjectsQuarantined.Load(),
 
-		MetadataDecodeFailures: m.MetadataDecodeFailures.Load(),
-		PanicsRecovered:        m.PanicsRecovered.Load(),
-		BytesUploaded:          m.BytesUploaded.Load(),
-		BytesDownloaded:        m.BytesDownloaded.Load(),
+		MetadataDecodeFailures:    m.MetadataDecodeFailures.Load(),
+		PanicsRecovered:           m.PanicsRecovered.Load(),
+		BytesUploaded:             m.BytesUploaded.Load(),
+		BytesDownloaded:           m.BytesDownloaded.Load(),
+		NativeConnectionsRejected: m.NativeConnectionsRejected.Load(),
+		NativeActiveConnections:   m.NativeActiveConnections.Load(),
+		RequestDurations:          m.snapshotLatencies(),
 	}
+}
+
+func (m *Metrics) snapshotLatencies() []LatencyHistogramSnapshot {
+	var out []LatencyHistogramSnapshot
+	m.latency.Range(func(k, v any) bool {
+		key := k.(latencyKey)
+		s := v.(*latencySeries)
+		snap := LatencyHistogramSnapshot{
+			Transport: key.transport,
+			Op:        key.op,
+			Count:     s.count.Load(),
+			SumSec:    float64(s.sumNanos.Load()) / 1e9,
+		}
+		var cum int64
+		for i := range DurationBuckets {
+			cum += s.buckets[i].Load()
+			snap.Buckets[i] = cum
+		}
+		if snap.Count > 0 {
+			out = append(out, snap)
+		}
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Transport != out[j].Transport {
+			return out[i].Transport < out[j].Transport
+		}
+		return out[i].Op < out[j].Op
+	})
+	return out
 }
 
 // MetricsSnapshot is a JSON-serializable point-in-time copy of metrics.
@@ -145,8 +265,11 @@ type MetricsSnapshot struct {
 	FsyncFailures      int64 `json:"fsync_failures"`
 	ObjectsQuarantined int64 `json:"objects_quarantined"`
 
-	MetadataDecodeFailures int64 `json:"metadata_decode_failures"`
-	PanicsRecovered        int64 `json:"panics_recovered"`
-	BytesUploaded          int64 `json:"bytes_uploaded"`
-	BytesDownloaded        int64 `json:"bytes_downloaded"`
+	MetadataDecodeFailures    int64                      `json:"metadata_decode_failures"`
+	PanicsRecovered           int64                      `json:"panics_recovered"`
+	BytesUploaded             int64                      `json:"bytes_uploaded"`
+	BytesDownloaded           int64                      `json:"bytes_downloaded"`
+	NativeConnectionsRejected int64                      `json:"-"`
+	NativeActiveConnections   int64                      `json:"-"`
+	RequestDurations          []LatencyHistogramSnapshot `json:"-"`
 }

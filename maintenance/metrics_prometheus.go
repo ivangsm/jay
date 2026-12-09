@@ -25,8 +25,9 @@ type MetricType string
 
 // The metric types jay exposes.
 const (
-	CounterType MetricType = "counter"
-	GaugeType   MetricType = "gauge"
+	CounterType   MetricType = "counter"
+	GaugeType     MetricType = "gauge"
+	HistogramType MetricType = "histogram"
 )
 
 // Label is one name="value" pair of a sample.
@@ -35,8 +36,10 @@ type Label struct {
 	Value string
 }
 
-// Sample is one line of a family: its labels and its value.
+// Sample is one line of a family: its optional metric name override (used by
+// histograms for _bucket/_sum/_count), its labels, and its value.
 type Sample struct {
+	Name   string
 	Labels []Label
 	Value  float64
 }
@@ -76,7 +79,7 @@ func labelled(name, value string, v int64) Sample {
 // The label values are the snapshot's own field names, so the JSON and the
 // Prometheus exports read alike.
 func (s MetricsSnapshot) PrometheusFamilies() []MetricFamily {
-	return []MetricFamily{
+	families := []MetricFamily{
 		{
 			Name: "jay_operations_total",
 			Help: "Object and bucket operations served, by operation. S3 API and native protocol combined.",
@@ -114,9 +117,75 @@ func (s MetricsSnapshot) PrometheusFamilies() []MetricFamily {
 			"Metadata records in bbolt that could not be decoded and were skipped.", s.MetadataDecodeFailures),
 		Counter("jay_panics_recovered_total",
 			"Handler panics recovered by the HTTP listeners or the native protocol. The process kept running with state that may be inconsistent.", s.PanicsRecovered),
+		Counter("jay_native_connections_rejected_total",
+			"Native TCP connections refused because the active connection limit was reached.", s.NativeConnectionsRejected),
+		Gauge("jay_native_active_connections",
+			"Current number of active native TCP connections.", float64(s.NativeActiveConnections)),
 		Gauge("jay_start_time_seconds",
 			"Unix time at which the jay process started.", unixSeconds(s)),
 	}
+	if hf, ok := s.prometheusHistogramFamily(); ok {
+		families = append(families, hf)
+	}
+	return families
+}
+
+// PrometheusFamiliesWithHistograms returns all standard families plus any
+// recorded request duration histograms. Kept separate from PrometheusFamilies
+// or appended when observations exist so empty histograms never emit 0-sample
+// families.
+func (s MetricsSnapshot) prometheusHistogramFamily() (MetricFamily, bool) {
+	if len(s.RequestDurations) == 0 {
+		return MetricFamily{}, false
+	}
+	const base = "jay_request_duration_seconds"
+	var samples []Sample
+	for _, h := range s.RequestDurations {
+		for i, bound := range DurationBuckets {
+			samples = append(samples, Sample{
+				Name: base + "_bucket",
+				Labels: []Label{
+					{Name: "transport", Value: h.Transport},
+					{Name: "op", Value: h.Op},
+					{Name: "le", Value: strconv.FormatFloat(bound, 'f', -1, 64)},
+				},
+				Value: float64(h.Buckets[i]),
+			})
+		}
+		samples = append(samples,
+			Sample{
+				Name: base + "_bucket",
+				Labels: []Label{
+					{Name: "transport", Value: h.Transport},
+					{Name: "op", Value: h.Op},
+					{Name: "le", Value: "+Inf"},
+				},
+				Value: float64(h.Count),
+			},
+			Sample{
+				Name: base + "_sum",
+				Labels: []Label{
+					{Name: "transport", Value: h.Transport},
+					{Name: "op", Value: h.Op},
+				},
+				Value: h.SumSec,
+			},
+			Sample{
+				Name: base + "_count",
+				Labels: []Label{
+					{Name: "transport", Value: h.Transport},
+					{Name: "op", Value: h.Op},
+				},
+				Value: float64(h.Count),
+			},
+		)
+	}
+	return MetricFamily{
+		Name:    base,
+		Help:    "Request duration in seconds by transport (s3 or native) and operation.",
+		Type:    HistogramType,
+		Samples: samples,
+	}, true
 }
 
 // unixSeconds is StartedAt as fractional Unix seconds. A snapshot built by
@@ -144,7 +213,11 @@ func WritePrometheus(w io.Writer, families []MetricFamily) error {
 		fmt.Fprintf(&buf, "# HELP %s %s\n", f.Name, escapeHelp(f.Help))
 		fmt.Fprintf(&buf, "# TYPE %s %s\n", f.Name, f.Type)
 		for _, s := range f.Samples {
-			buf.WriteString(f.Name)
+			sampleName := s.Name
+			if sampleName == "" {
+				sampleName = f.Name
+			}
+			buf.WriteString(sampleName)
 			writeLabels(&buf, s.Labels)
 			buf.WriteByte(' ')
 			buf.WriteString(formatValue(s.Value))
@@ -170,7 +243,7 @@ func validateFamilies(families []MetricFamily) error {
 			if !strings.HasSuffix(f.Name, "_total") {
 				return fmt.Errorf("prometheus: counter %s does not end in _total", f.Name)
 			}
-		case GaugeType:
+		case GaugeType, HistogramType:
 		default:
 			return fmt.Errorf("prometheus: %s has unsupported type %q", f.Name, f.Type)
 		}
@@ -180,6 +253,10 @@ func validateFamilies(families []MetricFamily) error {
 		series := map[string]bool{}
 		for _, s := range f.Samples {
 			var key strings.Builder
+			if s.Name != "" {
+				key.WriteString(s.Name)
+				key.WriteByte('\x00')
+			}
 			for _, l := range s.Labels {
 				if !validLabelName(l.Name) {
 					return fmt.Errorf("prometheus: %s has invalid label name %q", f.Name, l.Name)

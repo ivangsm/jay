@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -52,8 +53,11 @@ func (a *Auth) AuthenticateSigV4(r *http.Request) (*meta.Token, error) {
 	}
 
 	// Look up token by ID (access key = token ID)
-	token, err := a.db.GetToken(accessKey)
+	token, err := a.GetTokenCached(accessKey)
 	if err != nil {
+		if errors.Is(err, ErrTokenRevoked) || errors.Is(err, ErrTokenExpired) {
+			return nil, err
+		}
 		return nil, ErrInvalidCredentials
 	}
 
@@ -116,7 +120,7 @@ func (a *Auth) AuthenticateSigV4(r *http.Request) (*meta.Token, error) {
 	}
 
 	// Verify account
-	if err := a.checkAccountActive(token.AccountID); err != nil {
+	if err := a.CheckAccountActive(token.AccountID); err != nil {
 		return nil, err
 	}
 

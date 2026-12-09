@@ -151,8 +151,11 @@ func (a *Auth) AuthenticatePresignedSigV4(r *http.Request) (*meta.Token, error) 
 		}
 	}
 
-	token, err := a.db.GetToken(accessKey)
+	token, err := a.GetTokenCached(accessKey)
 	if err != nil {
+		if errors.Is(err, ErrTokenRevoked) || errors.Is(err, ErrTokenExpired) {
+			return nil, err
+		}
 		return nil, ErrInvalidCredentials
 	}
 	if token.Status == "revoked" {
@@ -197,7 +200,7 @@ func (a *Auth) AuthenticatePresignedSigV4(r *http.Request) (*meta.Token, error) 
 		return nil, err
 	}
 
-	if err := a.checkAccountActive(token.AccountID); err != nil {
+	if err := a.CheckAccountActive(token.AccountID); err != nil {
 		return nil, err
 	}
 

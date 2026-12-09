@@ -26,9 +26,14 @@ const s3ErrEntityTooLarge = "EntityTooLarge"
 // subject still apply with an empty token ID, which is the intended S3-like
 // behaviour for deny-over-anonymous.
 func (h *Handler) buildIdentity(r *http.Request, action string) objops.Identity {
+	return h.buildIdentityWithBucket(r, action, nil)
+}
+
+func (h *Handler) buildIdentityWithBucket(r *http.Request, action string, bucket *meta.Bucket) objops.Identity {
 	id := objops.Identity{
 		SourceIP: clientIP(r, h.trustProxyHeaders),
 		Action:   action,
+		Bucket:   bucket,
 	}
 	if tok := tokenFromContext(r.Context()); tok != nil {
 		id.TokenID = tok.TokenID
@@ -75,7 +80,7 @@ func (h *Handler) mapObjopsErr(w http.ResponseWriter, r *http.Request, err error
 // writeChunkedBodyError; a checksum carried in its trailer is verified like a
 // header one (see checksumVerifierFor).
 func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) {
-	token, ok := h.requireAuth(r, w, meta.ActionObjectPut, bucketName, objectKey)
+	token, bucket, ok := h.requireAuthBucket(r, w, meta.ActionObjectPut, bucketName, objectKey)
 	if !ok {
 		return
 	}
@@ -104,7 +109,7 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		bucketName, objectKey, contentType,
 		r.Body,
 		objops.PutOptions{UserMetadata: userMeta, Checksum: verifier},
-		h.buildIdentity(r, meta.ActionObjectPut),
+		h.buildIdentityWithBucket(r, meta.ActionObjectPut, bucket),
 	)
 	if err != nil {
 		if h.writeChecksumError(w, r, err, resource) {
@@ -142,14 +147,14 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 // and a client that verified it against a 206 body would reject a correct
 // transfer. The AWS CLI downloads anything over 8 MiB as ranged GETs.
 func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) {
-	token, ok := h.requireAuth(r, w, meta.ActionObjectGet, bucketName, objectKey)
+	token, bucket, ok := h.requireAuthBucket(r, w, meta.ActionObjectGet, bucketName, objectKey)
 	if !ok {
 		return
 	}
 
 	// HEAD-style metadata resolution first — we need Size/ContentType before
 	// we can set the headers and decide if this is a Range request.
-	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, h.buildIdentity(r, meta.ActionObjectGet))
+	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, h.buildIdentityWithBucket(r, meta.ActionObjectGet, bucket))
 	if err != nil {
 		if h.mapObjopsErr(w, r, err, bucketName, objectKey) {
 			return
@@ -235,12 +240,12 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 	if h.metrics != nil {
 		h.metrics.HeadObjectTotal.Add(1)
 	}
-	token, ok := h.requireAuth(r, w, meta.ActionObjectGet, bucketName, objectKey)
+	token, bucket, ok := h.requireAuthBucket(r, w, meta.ActionObjectGet, bucketName, objectKey)
 	if !ok {
 		return
 	}
 
-	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, h.buildIdentity(r, meta.ActionObjectGet))
+	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, h.buildIdentityWithBucket(r, meta.ActionObjectGet, bucket))
 	if err != nil {
 		switch {
 		case errors.Is(err, objops.ErrBucketNotFound), errors.Is(err, objops.ErrObjectNotFound):
@@ -271,12 +276,12 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 // handleDeleteObject handles DELETE /<bucket>/<key>. Returns 204 No Content
 // whether or not the object existed — mirrors S3 semantics (idempotent).
 func (h *Handler) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) {
-	token, ok := h.requireAuth(r, w, meta.ActionObjectDelete, bucketName, objectKey)
+	token, bucket, ok := h.requireAuthBucket(r, w, meta.ActionObjectDelete, bucketName, objectKey)
 	if !ok {
 		return
 	}
 
-	err := h.objops.DeleteObject(r.Context(), token, bucketName, objectKey, h.buildIdentity(r, meta.ActionObjectDelete))
+	err := h.objops.DeleteObject(r.Context(), token, bucketName, objectKey, h.buildIdentityWithBucket(r, meta.ActionObjectDelete, bucket))
 	if err != nil {
 		if h.mapObjopsErr(w, r, err, bucketName, objectKey) {
 			return

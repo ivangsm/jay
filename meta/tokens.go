@@ -24,7 +24,11 @@ func (db *DB) CreateAccount(a *Account) error {
 	if a.Status == "" {
 		a.Status = "active"
 	}
-	return db.putRecord(bucketAccounts, a.AccountID, a)
+	if err := db.putRecord(bucketAccounts, a.AccountID, a); err != nil {
+		return err
+	}
+	db.fireAccountInvalidate(a.AccountID)
+	return nil
 }
 
 // GetAccount retrieves an account by ID.
@@ -176,6 +180,25 @@ func (db *DB) SetTokenInvalidateHook(fn func(tokenID string)) {
 	db.hookMu.Lock()
 	db.tokenInvalidateHook = fn
 	db.hookMu.Unlock()
+}
+
+// SetAccountInvalidateHook registers a callback invoked after an account is
+// created or updated (for example suspended). The auth layer wires its
+// account cache invalidator here so suspension takes effect immediately.
+func (db *DB) SetAccountInvalidateHook(fn func(accountID string)) {
+	db.hookMu.Lock()
+	db.accountInvalidateHook = fn
+	db.hookMu.Unlock()
+}
+
+// fireAccountInvalidate invokes the registered account invalidation hook (if any).
+func (db *DB) fireAccountInvalidate(accountID string) {
+	db.hookMu.RLock()
+	fn := db.accountInvalidateHook
+	db.hookMu.RUnlock()
+	if fn != nil {
+		fn(accountID)
+	}
 }
 
 // fireTokenInvalidate invokes the registered hook (if any) for tokenID.

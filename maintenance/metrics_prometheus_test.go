@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The exposition is checked by parsing it back with a parser written from the
@@ -75,6 +76,16 @@ func parseExposition(t *testing.T, text string) map[string]*parsedFamily {
 		default:
 			name, labels, value := parseSampleLine(t, i+1, line)
 			f := families[name]
+			if f == nil {
+				for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+					if base, ok := strings.CutSuffix(name, suffix); ok {
+						if hf := families[base]; hf != nil && hf.typ == "histogram" {
+							f = hf
+							break
+						}
+					}
+				}
+			}
 			if f == nil || f.typ == "" {
 				t.Fatalf("line %d: sample of %s before its TYPE", i+1, name)
 			}
@@ -379,7 +390,7 @@ func TestWritePrometheus_RefusesBadFamiliesAndWritesNothing(t *testing.T) {
 		"name starting in digit":  {Gauge("1jay", "h", 1)},
 		"counter without _total":  {Counter("jay_requests", "h", 1)},
 		"family declared twice":   {good, good},
-		"unknown type":            {{Name: "jay_x", Help: "h", Type: "histogram", Samples: []Sample{{Value: 1}}}},
+		"unknown type":            {{Name: "jay_x", Help: "h", Type: "summary", Samples: []Sample{{Value: 1}}}},
 		"no samples":              {{Name: "jay_x", Help: "h", Type: GaugeType}},
 		"repeated series":         {{Name: "jay_x", Help: "h", Type: GaugeType, Samples: []Sample{{Value: 1}, {Value: 2}}}},
 		"invalid label name":      {{Name: "jay_x", Help: "h", Type: GaugeType, Samples: []Sample{{Labels: []Label{{Name: "a-b", Value: "v"}}, Value: 1}}}},
@@ -437,4 +448,28 @@ func TestSnapshotJSON_KeepsItsKeys(t *testing.T) {
 func TestRecordAdminAuthFailure_NilSafe(t *testing.T) {
 	var m *Metrics
 	m.RecordAdminAuthFailure()
+}
+
+func TestPrometheusFamilies_RequestDurationHistogramAndNativeMetrics(t *testing.T) {
+	m := NewMetrics()
+	m.AddNativeActiveConnections(3)
+	m.RecordNativeConnectionRejected()
+	m.ObserveRequestDuration("s3", "get_object", 15*time.Millisecond)
+	m.ObserveRequestDuration("native", "put_object", 120*time.Millisecond)
+
+	families := parseExposition(t, render(t, m.Snapshot().PrometheusFamilies()))
+	if f := families["jay_native_active_connections"]; f == nil || len(f.samples) != 1 || f.samples[0].value != 3 {
+		t.Fatalf("unexpected jay_native_active_connections: %+v", f)
+	}
+	if f := families["jay_native_connections_rejected_total"]; f == nil || len(f.samples) != 1 || f.samples[0].value != 1 {
+		t.Fatalf("unexpected jay_native_connections_rejected_total: %+v", f)
+	}
+	hf := families["jay_request_duration_seconds"]
+	if hf == nil || hf.typ != "histogram" {
+		t.Fatalf("missing histogram family jay_request_duration_seconds: %+v", hf)
+	}
+	// 2 series * (12 le buckets + 1 +Inf + 1 _sum + 1 _count = 15 samples) = 30 samples
+	if len(hf.samples) != 30 {
+		t.Fatalf("want 30 histogram samples, got %d", len(hf.samples))
+	}
 }

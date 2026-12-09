@@ -34,26 +34,43 @@ func DeriveKEK(signingSecret string) [32]byte {
 	return key
 }
 
-// SetSigningSecret derives and caches the KEK used to encrypt/decrypt
-// Token.SecretKey at rest. Must be called before any token read/write.
+// SetSigningSecret derives and caches the KEK and its AES-GCM AEAD used to
+// encrypt/decrypt Token.SecretKey at rest. Must be called before any token read/write.
 func (db *DB) SetSigningSecret(s string) {
 	k := DeriveKEK(s)
+	gcm, err := newGCM(k)
+	if err != nil {
+		panic("meta: cipher.NewGCM: " + err.Error())
+	}
 	db.kekMu.Lock()
 	db.kek = k
+	db.aead = gcm
 	db.kekSet = true
 	db.kekMu.Unlock()
 }
 
-// aesGCMEncrypt encrypts plain with kek, returning an "enc:v1:" prefixed value.
-func aesGCMEncrypt(kek [32]byte, plain string) (string, error) {
+func newGCM(kek [32]byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(kek[:])
 	if err != nil {
-		return "", fmt.Errorf("meta: aes.NewCipher: %w", err)
+		return nil, fmt.Errorf("meta: aes.NewCipher: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return "", fmt.Errorf("meta: cipher.NewGCM: %w", err)
+		return nil, fmt.Errorf("meta: cipher.NewGCM: %w", err)
 	}
+	return gcm, nil
+}
+
+// aesGCMEncrypt encrypts plain with kek, returning an "enc:v1:" prefixed value.
+func aesGCMEncrypt(kek [32]byte, plain string) (string, error) {
+	gcm, err := newGCM(kek)
+	if err != nil {
+		return "", err
+	}
+	return aesGCMEncryptWithAEAD(gcm, plain)
+}
+
+func aesGCMEncryptWithAEAD(gcm cipher.AEAD, plain string) (string, error) {
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return "", fmt.Errorf("meta: generate nonce: %w", err)
@@ -68,13 +85,16 @@ func aesGCMDecrypt(kek [32]byte, stored string) (string, error) {
 	if !strings.HasPrefix(stored, encryptedPrefix) {
 		return stored, nil
 	}
-	block, err := aes.NewCipher(kek[:])
+	gcm, err := newGCM(kek)
 	if err != nil {
-		return "", fmt.Errorf("meta: aes.NewCipher: %w", err)
+		return "", err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", fmt.Errorf("meta: cipher.NewGCM: %w", err)
+	return aesGCMDecryptWithAEAD(gcm, stored)
+}
+
+func aesGCMDecryptWithAEAD(gcm cipher.AEAD, stored string) (string, error) {
+	if !strings.HasPrefix(stored, encryptedPrefix) {
+		return stored, nil
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encryptedPrefix))
 	if err != nil {
@@ -94,20 +114,27 @@ func aesGCMDecrypt(kek [32]byte, stored string) (string, error) {
 
 func (db *DB) encryptSecret(plain string) (string, error) {
 	db.kekMu.RLock()
-	defer db.kekMu.RUnlock()
-	if !db.kekSet {
+	aead := db.aead
+	kekSet := db.kekSet
+	db.kekMu.RUnlock()
+	if !kekSet || aead == nil {
 		return "", errors.New("meta: signing secret not set — cannot encrypt token.SecretKey")
 	}
-	return aesGCMEncrypt(db.kek, plain)
+	return aesGCMEncryptWithAEAD(aead, plain)
 }
 
 func (db *DB) decryptSecret(stored string) (string, error) {
+	if !strings.HasPrefix(stored, encryptedPrefix) {
+		return stored, nil
+	}
 	db.kekMu.RLock()
-	defer db.kekMu.RUnlock()
-	if !db.kekSet {
+	aead := db.aead
+	kekSet := db.kekSet
+	db.kekMu.RUnlock()
+	if !kekSet || aead == nil {
 		return "", errors.New("meta: signing secret not set — cannot decrypt token.SecretKey")
 	}
-	return aesGCMDecrypt(db.kek, stored)
+	return aesGCMDecryptWithAEAD(aead, stored)
 }
 
 // minSigningSecretLen is the server's floor for JAY_SIGNING_SECRET

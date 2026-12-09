@@ -20,20 +20,23 @@ type BucketStatsResponse struct {
 // The "/_stats/" prefix is non-collidable with S3 bucket paths since Jay
 // bucket names cannot start with an underscore (see api/bucket_handlers.go).
 func (h *Handler) handleBucketStats(w http.ResponseWriter, r *http.Request, bucketName string) {
-	_, ok := h.requireAuth(r, w, meta.ActionBucketReadMeta, bucketName, "")
+	_, b, ok := h.requireAuthBucket(r, w, meta.ActionBucketReadMeta, bucketName, "")
 	if !ok {
 		return
 	}
 
-	b, err := h.db.GetBucket(bucketName)
-	if err != nil {
-		if errors.Is(err, meta.ErrBucketNotFound) {
-			http.Error(w, `{"error":"bucket not found"}`, http.StatusNotFound)
+	if b == nil {
+		var err error
+		b, err = h.db.GetBucket(bucketName)
+		if err != nil {
+			if errors.Is(err, meta.ErrBucketNotFound) {
+				http.Error(w, `{"error":"bucket not found"}`, http.StatusNotFound)
+				return
+			}
+			h.log.Error("stats: get bucket", "err", err)
+			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
 			return
 		}
-		h.log.Error("stats: get bucket", "err", err)
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
 	}
 
 	count, total, err := h.db.BucketStats(b.ID)

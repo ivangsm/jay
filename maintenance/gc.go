@@ -17,15 +17,21 @@ import (
 // bbolt record and on-disk parts are reclaimed by the GC.
 const multipartMaxAge = 24 * time.Hour
 
+// defaultDeletionCooldown is the minimum interval between immediate GC passes
+// triggered by NotifyDeletion. Burst deletes within this window are coalesced
+// into a single trailing pass once the cooldown expires.
+const defaultDeletionCooldown = 5 * time.Second
+
 // GC performs garbage collection of orphaned files.
 type GC struct {
-	dataDir  string
-	db       *meta.DB
-	st       *store.Store
-	log      *slog.Logger
-	interval time.Duration
-	quit     chan struct{}
-	running  atomic.Bool
+	dataDir          string
+	db               *meta.DB
+	st               *store.Store
+	log              *slog.Logger
+	interval         time.Duration
+	deletionCooldown time.Duration
+	quit             chan struct{}
+	running          atomic.Bool
 
 	// passes counts completed sweeps. It is the only observable that tells
 	// "the loop ran and found nothing" apart from "the loop did not run", which
@@ -43,13 +49,14 @@ type GC struct {
 // NewGC creates a garbage collector.
 func NewGC(dataDir string, db *meta.DB, st *store.Store, log *slog.Logger, interval time.Duration) *GC {
 	return &GC{
-		dataDir:  dataDir,
-		db:       db,
-		st:       st,
-		log:      log,
-		interval: interval,
-		quit:     make(chan struct{}),
-		deleted:  make(chan struct{}, 1),
+		dataDir:          dataDir,
+		db:               db,
+		st:               st,
+		log:              log,
+		interval:         interval,
+		deletionCooldown: defaultDeletionCooldown,
+		quit:             make(chan struct{}),
+		deleted:          make(chan struct{}, 1),
 	}
 }
 
@@ -86,19 +93,52 @@ func (gc *GC) loop() {
 	timer := time.NewTimer(1 * time.Minute)
 	defer timer.Stop()
 
+	var (
+		lastRun       time.Time
+		cooldownTimer *time.Timer
+		cooldownCh    <-chan time.Time
+	)
+	defer func() {
+		if cooldownTimer != nil {
+			cooldownTimer.Stop()
+		}
+	}()
+
+	runPass := func() {
+		if cooldownTimer != nil {
+			cooldownTimer.Stop()
+			cooldownTimer = nil
+			cooldownCh = nil
+		}
+		gc.RunOnce()
+		lastRun = time.Now()
+		timer.Reset(gc.interval)
+	}
+
 	for {
 		select {
 		case <-gc.quit:
 			return
 		case <-timer.C:
-			gc.RunOnce()
-			timer.Reset(gc.interval)
+			runPass()
+		case <-cooldownCh:
+			timer.Stop()
+			runPass()
 		case <-gc.deleted:
 			// No drain after Stop(): since Go 1.23 a Timer's channel is
 			// unbuffered and Stop() leaves no stale value waiting.
-			timer.Stop()
-			gc.RunOnce()
-			timer.Reset(gc.interval)
+			if gc.deletionCooldown <= 0 || lastRun.IsZero() || time.Since(lastRun) >= gc.deletionCooldown {
+				timer.Stop()
+				runPass()
+				continue
+			}
+			// Within cooldown: schedule a single trailing pass for the
+			// remaining window so burst deletes coalesce into one scan.
+			if cooldownTimer == nil {
+				wait := gc.deletionCooldown - time.Since(lastRun)
+				cooldownTimer = time.NewTimer(wait)
+				cooldownCh = cooldownTimer.C
+			}
 		}
 	}
 }

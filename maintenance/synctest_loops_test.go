@@ -170,3 +170,38 @@ func TestScrubberLoop_FirstPassAt30s(t *testing.T) {
 		}
 	})
 }
+
+func TestGCLoop_NotifyDeletionBurstCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gc, _, _ := testGCWithStore(t, time.Hour)
+		gc.Start()
+		t.Cleanup(gc.Stop)
+
+		// First scheduled pass at 1m.
+		synctest.Sleep(1 * time.Minute)
+		synctest.Wait()
+		if n := gc.Passes(); n != 1 {
+			t.Fatalf("want 1 initial pass, got %d", n)
+		}
+
+		// Advance past cooldown, then burst 10 deletions.
+		synctest.Sleep(10 * time.Second)
+		synctest.Wait()
+
+		for range 10 {
+			gc.NotifyDeletion()
+			synctest.Wait()
+		}
+		// Only the first deletion triggers an immediate pass; the rest are
+		// coalesced into a single trailing pass after defaultDeletionCooldown.
+		if n := gc.Passes(); n != 2 {
+			t.Fatalf("want 2 passes immediately after burst, got %d", n)
+		}
+
+		synctest.Sleep(defaultDeletionCooldown)
+		synctest.Wait()
+		if n := gc.Passes(); n != 3 {
+			t.Fatalf("want 3 passes after cooldown trailing pass, got %d", n)
+		}
+	})
+}
