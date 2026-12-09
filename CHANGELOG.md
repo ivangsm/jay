@@ -8,6 +8,12 @@ section here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions are [SemVer](https://semver.org/).
 
+## [1.0.2] - 2026-12-09
+
+### Release CI
+
+- **Fixed Docker image smoke-test false negative.** Captured `docker logs` before running `grep -q` so `set -o pipefail` no longer triggers a `SIGPIPE` exit when the version line matches early.
+
 ## [1.0.1] - 2026-12-09
 
 ### Performance & Observability

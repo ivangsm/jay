@@ -129,7 +129,8 @@ jobs:
             sleep 1
           done
 
-          docker logs jay-smoke
+          smoke_logs="$(docker logs jay-smoke 2>&1)"
+          printf '%s\n' "$smoke_logs"
 
           if [ "$ready" -ne 1 ]; then
             echo "jay never became ready" >&2
@@ -138,7 +139,7 @@ jobs:
           fi
 
           expected="${GITHUB_REF_NAME#v}"
-          if ! docker logs jay-smoke 2>&1 | grep -q "\"version\":\"${expected}\""; then
+          if ! grep -q "\"version\":\"${expected}\"" <<<"$smoke_logs"; then
             echo "image reports the wrong version: expected ${expected}" >&2
             docker rm -f jay-smoke >/dev/null 2>&1 || true
             exit 1
