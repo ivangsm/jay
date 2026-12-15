@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -50,6 +51,11 @@ func (a *Auth) AuthenticateSigV4(r *http.Request) (*meta.Token, error) {
 
 	if accessKey == "" || providedSig == "" {
 		return nil, ErrInvalidCredentials
+	}
+
+	signed := parseSignedHeaders(signedHeadersStr)
+	if err := validateSensitiveHeadersSigned(r, signed); err != nil {
+		return nil, err
 	}
 
 	// Look up token by ID (access key = token ID)
@@ -93,11 +99,16 @@ func (a *Auth) AuthenticateSigV4(r *http.Request) (*meta.Token, error) {
 		return nil, ErrInvalidCredentials
 	}
 
+	// Verify account before reading/hashing potentially large request bodies.
+	if err := a.CheckAccountActive(token.AccountID); err != nil {
+		return nil, err
+	}
+
 	// The signature only covers the *declared* payload hash. Without checking
 	// that the body actually hashes to it, anyone replaying a captured request
 	// (or a MITM) could swap the body and keep the signature valid. Done after
-	// the signature check so an unauthenticated caller can never make us buffer
-	// a body.
+	// the signature and account checks so an unauthenticated or suspended caller
+	// can never make us buffer a body.
 	//
 	// A STREAMING-* literal is the one declared hash that is not checked here,
 	// and it is not skipped either: the body is replaced by a decoder that
@@ -119,12 +130,29 @@ func (a *Auth) AuthenticateSigV4(r *http.Request) (*meta.Token, error) {
 		return nil, err
 	}
 
-	// Verify account
-	if err := a.CheckAccountActive(token.AccountID); err != nil {
-		return nil, err
-	}
-
 	return token, nil
+}
+
+// isSensitiveCopyHeader reports whether lowerName is an S3 copy or operation
+// directive header that changes the semantics of a PUT request and must
+// therefore be covered by the request signature.
+func isSensitiveCopyHeader(lowerName string) bool {
+	return lowerName == "x-amz-metadata-directive" ||
+		strings.HasPrefix(lowerName, "x-amz-copy-")
+}
+
+// validateSensitiveHeadersSigned ensures that any sensitive copy/operation
+// header present on r is explicitly covered by signed. Without this check, an
+// attacker holding a presigned PUT URL (which signs only host) could inject
+// x-amz-copy-source to hijack a PutObject into a CopyObject.
+func validateSensitiveHeadersSigned(r *http.Request, signed []string) error {
+	for k := range r.Header {
+		lk := strings.ToLower(k)
+		if isSensitiveCopyHeader(lk) && !slices.Contains(signed, lk) {
+			return fmt.Errorf("%w: signed headers must cover %s", ErrInvalidCredentials, lk)
+		}
+	}
+	return nil
 }
 
 // maxSignedPayloadSize bounds how much request body we are willing to buffer in
@@ -260,12 +288,9 @@ func buildCanonicalRequestFrom(r *http.Request, signedHeaders, rawQuery, payload
 	// HTTP method
 	method := r.Method
 
-	// Canonical URI — use EscapedPath per the AWS SigV4 spec so that
-	// keys with special characters (spaces, unicode) are percent-encoded.
-	uri := r.URL.EscapedPath()
-	if uri == "" {
-		uri = "/"
-	}
+	// Canonical URI — S3 UriEncode(path, encodeSlash=false): keep unreserved
+	// bytes (A-Za-z0-9-_.~) and '/', percent-encode everything else as %XX.
+	uri := canonicalURI(r)
 
 	// Canonical query string — SigV4 requires it normalised (sorted, RFC 3986
 	// percent-encoded), not the raw string as it arrived on the wire.
@@ -279,9 +304,21 @@ func buildCanonicalRequestFrom(r *http.Request, signedHeaders, rawQuery, payload
 	sort.Strings(headerNames)
 	var canonHeaders strings.Builder
 	for _, h := range headerNames {
-		val := strings.TrimSpace(r.Header.Get(h))
+		vals := r.Header.Values(h)
+		var val string
+		if len(vals) > 0 {
+			if len(vals) == 1 {
+				val = normalizeHeaderValue(vals[0])
+			} else {
+				norm := make([]string, len(vals))
+				for i, v := range vals {
+					norm[i] = normalizeHeaderValue(v)
+				}
+				val = strings.Join(norm, ",")
+			}
+		}
 		if h == "host" && val == "" {
-			val = r.Host
+			val = normalizeHeaderValue(r.Host)
 		}
 		canonHeaders.WriteString(h)
 		canonHeaders.WriteString(":")
@@ -356,14 +393,111 @@ func rfc3986Escape(s string) string {
 	for i := range len(s) {
 		c := s[i]
 		switch {
-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
-			c == '-', c == '_', c == '.', c == '~':
+		case isUnreservedURIByte(c):
 			b.WriteByte(c)
 		default:
 			b.WriteByte('%')
 			b.WriteByte(upperhex[c>>4])
 			b.WriteByte(upperhex[c&0x0f])
 		}
+	}
+	return b.String()
+}
+
+func isUnreservedURIByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+// canonicalURI encodes r.URL using S3's UriEncode(path, encodeSlash=false)
+// semantics: A-Za-z0-9-_.~ and '/' stay unencoded; every other byte (including
+// ':', '@', '+', spaces, UTF-8) is uppercase %XX. When r.URL.RawPath is set and
+// matches r.URL.Path, already-escaped %XX sequences (including %2F) are decoded
+// and normalized rather than double-encoded.
+func canonicalURI(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return "/"
+	}
+	const upperhex = "0123456789ABCDEF"
+	writeEncodedByte := func(b *strings.Builder, c byte) {
+		if isUnreservedURIByte(c) {
+			b.WriteByte(c)
+			return
+		}
+		b.WriteByte('%')
+		b.WriteByte(upperhex[c>>4])
+		b.WriteByte(upperhex[c&0x0f])
+	}
+
+	if raw := r.URL.RawPath; raw != "" && r.URL.EscapedPath() == raw {
+		var b strings.Builder
+		b.Grow(len(raw))
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			switch {
+			case c == '/':
+				b.WriteByte('/')
+			case c == '%' && i+2 < len(raw):
+				hi, okHi := hexDigit(raw[i+1])
+				lo, okLo := hexDigit(raw[i+2])
+				if okHi && okLo {
+					decoded := hi<<4 | lo
+					if decoded == '/' {
+						b.WriteString("%2F")
+					} else {
+						writeEncodedByte(&b, decoded)
+					}
+					i += 2
+					continue
+				}
+				writeEncodedByte(&b, c)
+			default:
+				writeEncodedByte(&b, c)
+			}
+		}
+		if b.Len() == 0 {
+			return "/"
+		}
+		return b.String()
+	}
+
+	p := r.URL.Path
+	if p == "" {
+		return "/"
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := range len(p) {
+		if p[i] == '/' {
+			b.WriteByte('/')
+			continue
+		}
+		writeEncodedByte(&b, p[i])
+	}
+	return b.String()
+}
+
+// normalizeHeaderValue trims leading/trailing OWS and collapses consecutive
+// internal spaces/tabs to a single space per the SigV4 spec.
+func normalizeHeaderValue(v string) string {
+	v = strings.Trim(v, " \t")
+	if !strings.Contains(v, "  ") && !strings.ContainsRune(v, '\t') {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	inSpace := false
+	for i := range len(v) {
+		c := v[i]
+		if c == ' ' || c == '\t' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		b.WriteByte(c)
 	}
 	return b.String()
 }

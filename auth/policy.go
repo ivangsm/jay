@@ -13,8 +13,8 @@ import (
 // case it covers is something the sender wrote, not something jay failed at.
 var ErrInvalidPolicy = errors.New("auth: invalid bucket policy")
 
-// The two effects a statement can carry. matchesEffect lowercases before
-// comparing, so the document may spell them in any case.
+// The two effects a statement can carry. matchesEffect trims whitespace and
+// compares case-insensitively, so the document may spell them in any case.
 const (
 	effectAllow = "allow"
 	effectDeny  = "deny"
@@ -152,7 +152,7 @@ func matchesEffect(policy *BucketPolicy, effect, tokenID, action, objectKey, cli
 	}
 
 	for _, stmt := range policy.Statements {
-		if strings.ToLower(stmt.Effect) != effect {
+		if !strings.EqualFold(strings.TrimSpace(stmt.Effect), effect) {
 			continue
 		}
 		if !matchesSubject(stmt.Subjects, tokenID) {

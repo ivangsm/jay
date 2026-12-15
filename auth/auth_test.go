@@ -11,9 +11,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1423,5 +1426,316 @@ func TestParsePolicy_Cached(t *testing.T) {
 	}
 	if p1 != p2 {
 		t.Fatal("expected ParsePolicy to return cached *BucketPolicy pointer")
+	}
+}
+
+func TestEvaluatePolicyDeny_TrimSpaceAndCase(t *testing.T) {
+	p := &BucketPolicy{
+		Statements: []PolicyStatement{{
+			Effect:   "  dEnY \t",
+			Actions:  []string{"object:get"},
+			Subjects: []string{"*"},
+		}},
+	}
+	if !EvaluatePolicyDeny(p, "any-tok", "object:get", "k", "1.2.3.4") {
+		t.Fatal("expected trimmed/case-insensitive Deny effect to match")
+	}
+	allow := &BucketPolicy{
+		Statements: []PolicyStatement{{
+			Effect:   " Allow ",
+			Actions:  []string{"object:get"},
+			Subjects: []string{"*"},
+		}},
+	}
+	if !EvaluatePolicyAllow(allow, "any-tok", "object:get", "k", "1.2.3.4") {
+		t.Fatal("expected trimmed/case-insensitive Allow effect to match")
+	}
+}
+
+func TestCacheTOCTOU_GenerationPreventsStaleFill(t *testing.T) {
+	db := openTestDB(t)
+	acc, tok := seedToken(t, db, "toctou-tok", "toctou-secret", []string{"*"})
+	bkt := &meta.Bucket{
+		ID:             "toctou-bkt-id",
+		Name:           "toctou-bkt",
+		OwnerAccountID: acc.AccountID,
+		Visibility:     meta.VisibilityPublicRead,
+		Status:         "active",
+	}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	a := New(db)
+
+	// Concurrently exercise cache fills and invalidations under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 20 {
+				switch id % 4 {
+				case 0:
+					_, _ = a.GetTokenCached(tok.TokenID)
+				case 1:
+					_ = a.CheckAccountActive(acc.AccountID)
+				case 2:
+					_ = a.IsPublicRead(bkt.Name)
+				case 3:
+					a.InvalidateToken(tok.TokenID)
+					a.InvalidateAccount(acc.AccountID)
+					a.InvalidateBucket(bkt.Name)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Verify that incrementing generation prevents stale cache fills directly.
+	a.InvalidateToken(tok.TokenID)
+	a.mu.RLock()
+	beforeTokGen := a.tokenGen.Load()
+	a.mu.RUnlock()
+	a.InvalidateToken(tok.TokenID)
+	a.mu.Lock()
+	if a.tokenGen.Load() == beforeTokGen {
+		t.Fatal("expected InvalidateToken to increment tokenGen")
+	}
+	a.mu.Unlock()
+
+	a.mu.RLock()
+	beforeAccGen := a.accountGen.Load()
+	a.mu.RUnlock()
+	a.InvalidateAccount(acc.AccountID)
+	if a.accountGen.Load() == beforeAccGen {
+		t.Fatal("expected InvalidateAccount to increment accountGen")
+	}
+
+	a.mu.RLock()
+	beforeBktGen := a.bucketGen.Load()
+	a.mu.RUnlock()
+	a.InvalidateBucket(bkt.Name)
+	if a.bucketGen.Load() == beforeBktGen {
+		t.Fatal("expected InvalidateBucket to increment bucketGen")
+	}
+}
+
+func TestAuthCaches_TokenKeysCleanupAndCaps(t *testing.T) {
+	db := openTestDB(t)
+	acc, tok := seedToken(t, db, "cap-tok", "cap-secret", []string{"*"})
+	a := New(db)
+
+	// 1. Validate bearer populates cache and tokenKeys; InvalidateAccount cleans tokenKeys.
+	if _, err := a.AuthenticateCredentials(tok.TokenID, "cap-secret"); err != nil {
+		t.Fatalf("AuthenticateCredentials: %v", err)
+	}
+	a.mu.RLock()
+	hasKeys := len(a.tokenKeys[tok.TokenID]) > 0
+	a.mu.RUnlock()
+	if !hasKeys {
+		t.Fatal("expected tokenKeys entry after AuthenticateCredentials")
+	}
+	a.InvalidateAccount(acc.AccountID)
+	a.mu.RLock()
+	remaining := len(a.tokenKeys[tok.TokenID])
+	_, stillCached := a.sigV4Cache[tok.TokenID]
+	a.mu.RUnlock()
+	if remaining != 0 || stillCached {
+		t.Fatalf("InvalidateAccount leaked cache state: tokenKeys=%d sigV4Cached=%v", remaining, stillCached)
+	}
+
+	// 2. Exceeding authFailCacheMax must sweep/reset tokenKeys instead of leaking.
+	now := time.Now()
+	for i := range authFailCacheMax + 25 {
+		tid := fmt.Sprintf("bogus-tok-%d", i)
+		a.mu.RLock()
+		gen := a.tokenGen.Load()
+		a.mu.RUnlock()
+		a.cacheAuthFailure(tid, cacheKey(tid, "bad"), ErrInvalidCredentials, now, gen)
+	}
+	a.mu.RLock()
+	failLen := len(a.failCache)
+	tkLen := len(a.tokenKeys)
+	a.mu.RUnlock()
+	if failLen > authFailCacheMax || tkLen > authFailCacheMax {
+		t.Fatalf("cache overflowed cap: failCache=%d tokenKeys=%d", failLen, tkLen)
+	}
+
+	// 3. accountCache and publicBucketCache respect their caps.
+	for i := range accountCacheMax + 10 {
+		_ = a.CheckAccountActive(fmt.Sprintf("missing-acct-%d", i))
+	}
+	for i := range publicBucketCacheMax + 10 {
+		_ = a.IsPublicRead(fmt.Sprintf("missing-bkt-%d", i))
+	}
+	a.mu.RLock()
+	acctLen := len(a.accountCache)
+	bktLen := len(a.publicBucketCache)
+	a.mu.RUnlock()
+	if acctLen > accountCacheMax {
+		t.Fatalf("accountCache exceeded cap: %d > %d", acctLen, accountCacheMax)
+	}
+	if bktLen > publicBucketCacheMax {
+		t.Fatalf("publicBucketCache exceeded cap: %d > %d", bktLen, publicBucketCacheMax)
+	}
+}
+
+type failOnReadBody struct {
+	readCalled bool
+}
+
+func (f *failOnReadBody) Read([]byte) (int, error) {
+	f.readCalled = true
+	return 0, errors.New("body must not be read for suspended account")
+}
+func (f *failOnReadBody) Close() error { return nil }
+
+func TestAuthenticateSigV4_ChecksAccountBeforeReadingBody(t *testing.T) {
+	db := openTestDB(t)
+	acc, tok := seedToken(t, db, "susp-sigv4-tok", "susp-sigv4-sec", []string{"*"})
+	acc.Status = "suspended"
+	if err := db.CreateAccount(acc); err != nil {
+		t.Fatalf("suspend account: %v", err)
+	}
+	a := New(db)
+
+	now := time.Now().UTC()
+	amzDate := now.Format(amzDateFormat)
+	dateStamp := now.Format(amzDateStampFormat)
+	region := "us-east-1"
+
+	body := &failOnReadBody{}
+	req := httptest.NewRequest(http.MethodPut, "http://jay.test/b/k", body)
+	req.ContentLength = 1024
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", sha256Hex("hello"))
+
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	cr := buildCanonicalRequest(req, signedHeaders)
+	sts := buildStringToSign(dateStamp, amzDate, region, cr)
+	sig := hex.EncodeToString(hmacSHA256(deriveSigningKey("susp-sigv4-sec", dateStamp, region, sigV4Service), []byte(sts)))
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+tok.TokenID+"/"+dateStamp+"/"+region+"/s3/aws4_request, SignedHeaders="+signedHeaders+", Signature="+sig)
+
+	_, err := a.AuthenticateSigV4(req)
+	if !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("want ErrAccessDenied for suspended account, got %v", err)
+	}
+	if body.readCalled {
+		t.Fatal("verifyPayloadHash read request body despite suspended account")
+	}
+}
+
+func TestCanonicalURI_S3UriEncode(t *testing.T) {
+	cases := []struct {
+		name    string
+		makeReq func() *http.Request
+		want    string
+	}{
+		{
+			name:    "empty path defaults to slash",
+			makeReq: func() *http.Request { return &http.Request{URL: &url.URL{Path: ""}} },
+			want:    "/",
+		},
+		{
+			name:    "root slash",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/", nil) },
+			want:    "/",
+		},
+		{
+			name:    "unreserved characters stay unencoded",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/bkt/A-Z_a.z~09", nil) },
+			want:    "/bkt/A-Z_a.z~09",
+		},
+		{
+			name:    "unescaped colon at plus encoded per S3 UriEncode",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/bkt/a:b@c+d", nil) },
+			want:    "/bkt/a%3Ab%40c%2Bd",
+		},
+		{
+			name:    "already escaped colon at plus not double-encoded",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/bkt/a%3Ab%40c%2Bd", nil) },
+			want:    "/bkt/a%3Ab%40c%2Bd",
+		},
+		{
+			name:    "lowercase hex normalized to uppercase",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/bkt/a%3ab%40c%2bd", nil) },
+			want:    "/bkt/a%3Ab%40c%2Bd",
+		},
+		{
+			name:    "spaces and percent sign",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/bkt/100%25%20ok", nil) },
+			want:    "/bkt/100%25%20ok",
+		},
+		{
+			name:    "encoded slash in RawPath preserved",
+			makeReq: func() *http.Request { return httptest.NewRequest(http.MethodGet, "/bkt/a%2Fb", nil) },
+			want:    "/bkt/a%2Fb",
+		},
+		{
+			name:    "UTF-8 bytes percent encoded",
+			makeReq: func() *http.Request { return &http.Request{URL: &url.URL{Path: "/bkt/café"}} },
+			want:    "/bkt/caf%C3%A9",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canonicalURI(tc.makeReq()); got != tc.want {
+				t.Fatalf("canonicalURI() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildCanonicalRequest_RepeatedHeadersAndWhitespace(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPut, "http://s3.example.com/bkt/a:b@c+d", nil)
+	r.Header.Add("X-Amz-Meta-Tags", "  alpha   beta  ")
+	r.Header.Add("X-Amz-Meta-Tags", "\tgamma\t\tdelta ")
+	r.Header.Set("x-amz-date", "20130524T000000Z")
+	r.Header.Set("x-amz-content-sha256", unsignedPayload)
+
+	canon := buildCanonicalRequest(r, "host;x-amz-content-sha256;x-amz-date;x-amz-meta-tags")
+	lines := strings.Split(canon, "\n")
+	if lines[1] != "/bkt/a%3Ab%40c%2Bd" {
+		t.Fatalf("canonical URI = %q, want %q", lines[1], "/bkt/a%3Ab%40c%2Bd")
+	}
+
+	wantHeaderLine := "x-amz-meta-tags:alpha beta,gamma delta"
+	if !slices.Contains(lines, wantHeaderLine) {
+		t.Fatalf("canonical request missing %q:\n%s", wantHeaderLine, canon)
+	}
+}
+
+func TestAuthenticateSigV4_SpecialPathAndRepeatedHeaders(t *testing.T) {
+	db := openTestDB(t)
+	_, tok := seedToken(t, db, "sigv4-special-tok", "sigv4-special-sec", []string{"*"})
+	a := New(db)
+
+	now := time.Now().UTC()
+	dateStr := now.Format(amzDateStampFormat)
+	amzDate := now.Format(amzDateFormat)
+	region := "us-east-1"
+
+	req := httptest.NewRequest(http.MethodGet, "http://jay.test/bkt/dir/a%3Ab%40c%2Bd", nil)
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", unsignedPayload)
+	req.Header.Add("X-Amz-Meta-Multi", "  one   two ")
+	req.Header.Add("X-Amz-Meta-Multi", "three\t\tfour")
+
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date;x-amz-meta-multi"
+	cr := buildCanonicalRequest(req, signedHeaders)
+	sts := buildStringToSign(dateStr, amzDate, region, cr)
+	sig := hex.EncodeToString(hmacSHA256(deriveSigningKey("sigv4-special-sec", dateStr, region, sigV4Service), []byte(sts)))
+	req.Header.Set("Authorization", fmt.Sprintf(
+		"AWS4-HMAC-SHA256 Credential=%s/%s/%s/s3/aws4_request, SignedHeaders=%s, Signature=%s",
+		tok.TokenID, dateStr, region, signedHeaders, sig,
+	))
+
+	got, err := a.AuthenticateSigV4(req)
+	if err != nil {
+		t.Fatalf("AuthenticateSigV4: %v", err)
+	}
+	if got.TokenID != tok.TokenID {
+		t.Fatalf("token = %q, want %q", got.TokenID, tok.TokenID)
 	}
 }

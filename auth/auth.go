@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ivangsm/jay/internal/jsonx"
@@ -67,6 +68,14 @@ const authFailCacheTTL = 5 * time.Second
 // are swept and — if that is not enough — the map is dropped entirely.
 const authFailCacheMax = 4096
 
+// authCacheMax, accountCacheMax, and publicBucketCacheMax bound the remaining
+// in-memory auth caches against unbounded growth under high cardinality inputs.
+const (
+	authCacheMax         = 16384
+	accountCacheMax      = 4096
+	publicBucketCacheMax = 4096
+)
+
 // authCacheEntry stores a validated token with an expiry time.
 type authCacheEntry struct {
 	token     *meta.Token
@@ -75,6 +84,7 @@ type authCacheEntry struct {
 
 // authFailEntry remembers a rejected credential pair until deadline.
 type authFailEntry struct {
+	tokenID  string
 	err      error
 	deadline time.Time
 }
@@ -104,6 +114,9 @@ type Auth struct {
 	tokenKeys         map[string]map[[32]byte]struct{} // tokenID → set of cache keys (positive + negative)
 	accountCache      map[string]accountCacheEntry
 	publicBucketCache map[string]publicBucketEntry
+	tokenGen          atomic.Uint64
+	accountGen        atomic.Uint64
+	bucketGen         atomic.Uint64
 }
 
 // New creates an Auth instance.
@@ -134,6 +147,7 @@ func cacheKey(tokenID, secret string) [32]byte {
 func (a *Auth) InvalidateToken(tokenID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.tokenGen.Add(1)
 	delete(a.sigV4Cache, tokenID)
 	if keys, ok := a.tokenKeys[tokenID]; ok {
 		for k := range keys {
@@ -148,14 +162,30 @@ func (a *Auth) InvalidateToken(tokenID string) {
 // suspension or reactivation takes effect immediately.
 func (a *Auth) InvalidateAccount(accountID string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.accountGen.Add(1)
+	a.tokenGen.Add(1)
 	delete(a.accountCache, accountID)
-	a.mu.Unlock()
+	for tid, entry := range a.sigV4Cache {
+		if entry.token != nil && entry.token.AccountID == accountID {
+			delete(a.sigV4Cache, tid)
+		}
+	}
+	for k, entry := range a.cache {
+		if entry.token != nil && entry.token.AccountID == accountID {
+			delete(a.cache, k)
+			if entry.token.TokenID != "" {
+				a.forgetKey(entry.token.TokenID, k)
+			}
+		}
+	}
 }
 
 // InvalidateBucket removes cached public-read status for bucketName so
 // visibility changes or bucket deletion take effect immediately.
 func (a *Auth) InvalidateBucket(bucketName string) {
 	a.mu.Lock()
+	a.bucketGen.Add(1)
 	delete(a.publicBucketCache, bucketName)
 	a.mu.Unlock()
 }
@@ -169,26 +199,47 @@ func (a *Auth) rememberKey(tokenID string, key [32]byte) {
 	a.tokenKeys[tokenID][key] = struct{}{}
 }
 
+// forgetKey disassociates a cache key from tokenID and deletes the inner map
+// once empty so tokenKeys never leaks entries after cache eviction.
+// Caller must hold a.mu.
+func (a *Auth) forgetKey(tokenID string, key [32]byte) {
+	keys := a.tokenKeys[tokenID]
+	if keys == nil {
+		return
+	}
+	delete(keys, key)
+	if len(keys) == 0 {
+		delete(a.tokenKeys, tokenID)
+	}
+}
+
 // cacheAuthFailure records a rejected credential pair so identical retries do
 // not pay for bcrypt again within authFailCacheTTL.
-func (a *Auth) cacheAuthFailure(tokenID string, key [32]byte, failErr error, now time.Time) {
+func (a *Auth) cacheAuthFailure(tokenID string, key [32]byte, failErr error, now time.Time, gen uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.tokenGen.Load() != gen {
+		return
+	}
 
 	if len(a.failCache) >= authFailCacheMax {
 		for k, e := range a.failCache {
 			if now.After(e.deadline) {
 				delete(a.failCache, k)
+				a.forgetKey(e.tokenID, k)
 			}
 		}
 		// Still full of live entries: drop everything rather than grow without
 		// bound. Worst case a handful of attackers pay for bcrypt again.
 		if len(a.failCache) >= authFailCacheMax {
+			for k, e := range a.failCache {
+				a.forgetKey(e.tokenID, k)
+			}
 			a.failCache = make(map[[32]byte]authFailEntry)
 		}
 	}
 
-	a.failCache[key] = authFailEntry{err: failErr, deadline: now.Add(authFailCacheTTL)}
+	a.failCache[key] = authFailEntry{tokenID: tokenID, err: failErr, deadline: now.Add(authFailCacheTTL)}
 	a.rememberKey(tokenID, key)
 }
 
@@ -244,6 +295,7 @@ func (a *Auth) validateToken(tokenID, secret string) (*meta.Token, error) {
 	hit = hit && now.Before(entry.expiresAt)
 	failEntry, failHit := a.failCache[key]
 	failHit = failHit && now.Before(failEntry.deadline)
+	gen := a.tokenGen.Load()
 	a.mu.RUnlock()
 
 	// Negative cache: identical bad credentials are rejected without bcrypt.
@@ -288,7 +340,7 @@ func (a *Auth) validateToken(tokenID, secret string) (*meta.Token, error) {
 	if err := bcrypt.CompareHashAndPassword([]byte(token.SecretHash), []byte(secret)); err != nil {
 		// Remember the failure briefly so a replay of the same wrong secret
 		// does not cost another bcrypt round.
-		a.cacheAuthFailure(tokenID, key, ErrInvalidCredentials, now)
+		a.cacheAuthFailure(tokenID, key, ErrInvalidCredentials, now, gen)
 		return nil, ErrInvalidCredentials
 	}
 
@@ -302,8 +354,28 @@ func (a *Auth) validateToken(tokenID, secret string) (*meta.Token, error) {
 	cached := *token
 	cached.SecretKey = ""
 	a.mu.Lock()
-	a.cache[key] = authCacheEntry{token: &cached, expiresAt: now.Add(authCacheTTL)}
-	a.rememberKey(token.TokenID, key)
+	if a.tokenGen.Load() == gen {
+		if len(a.cache) >= authCacheMax {
+			for k, e := range a.cache {
+				if now.After(e.expiresAt) {
+					delete(a.cache, k)
+					if e.token != nil && e.token.TokenID != "" {
+						a.forgetKey(e.token.TokenID, k)
+					}
+				}
+			}
+			if len(a.cache) >= authCacheMax {
+				for k, e := range a.cache {
+					if e.token != nil && e.token.TokenID != "" {
+						a.forgetKey(e.token.TokenID, k)
+					}
+				}
+				a.cache = make(map[[32]byte]authCacheEntry)
+			}
+		}
+		a.cache[key] = authCacheEntry{token: &cached, expiresAt: now.Add(authCacheTTL)}
+		a.rememberKey(token.TokenID, key)
+	}
 	a.mu.Unlock()
 
 	return token, nil
@@ -317,6 +389,7 @@ func (a *Auth) GetTokenCached(tokenID string) (*meta.Token, error) {
 	a.mu.RLock()
 	entry, hit := a.sigV4Cache[tokenID]
 	hit = hit && now.Before(entry.expiresAt)
+	gen := a.tokenGen.Load()
 	a.mu.RUnlock()
 
 	if hit {
@@ -341,7 +414,19 @@ func (a *Auth) GetTokenCached(tokenID string) (*meta.Token, error) {
 	}
 	cached := *token
 	a.mu.Lock()
-	a.sigV4Cache[tokenID] = authCacheEntry{token: &cached, expiresAt: now.Add(authCacheTTL)}
+	if a.tokenGen.Load() == gen {
+		if len(a.sigV4Cache) >= authCacheMax {
+			for tid, e := range a.sigV4Cache {
+				if now.After(e.expiresAt) {
+					delete(a.sigV4Cache, tid)
+				}
+			}
+			if len(a.sigV4Cache) >= authCacheMax {
+				a.sigV4Cache = make(map[string]authCacheEntry)
+			}
+		}
+		a.sigV4Cache[tokenID] = authCacheEntry{token: &cached, expiresAt: now.Add(authCacheTTL)}
+	}
 	a.mu.Unlock()
 	return token, nil
 }
@@ -355,6 +440,7 @@ func (a *Auth) CheckAccountActive(accountID string) error {
 	a.mu.RLock()
 	entry, hit := a.accountCache[accountID]
 	hit = hit && now.Before(entry.expiresAt)
+	gen := a.accountGen.Load()
 	a.mu.RUnlock()
 	if hit {
 		return entry.err
@@ -369,7 +455,19 @@ func (a *Auth) CheckAccountActive(accountID string) error {
 	}
 
 	a.mu.Lock()
-	a.accountCache[accountID] = accountCacheEntry{err: resErr, expiresAt: now.Add(accountCacheTTL)}
+	if a.accountGen.Load() == gen {
+		if _, exists := a.accountCache[accountID]; !exists && len(a.accountCache) >= accountCacheMax {
+			for id, e := range a.accountCache {
+				if now.After(e.expiresAt) {
+					delete(a.accountCache, id)
+				}
+			}
+			if len(a.accountCache) >= accountCacheMax {
+				a.accountCache = make(map[string]accountCacheEntry)
+			}
+		}
+		a.accountCache[accountID] = accountCacheEntry{err: resErr, expiresAt: now.Add(accountCacheTTL)}
+	}
 	a.mu.Unlock()
 	return resErr
 }
@@ -519,6 +617,7 @@ func (a *Auth) IsPublicRead(bucketName string) bool {
 	a.mu.RLock()
 	entry, hit := a.publicBucketCache[bucketName]
 	hit = hit && now.Before(entry.expiresAt)
+	gen := a.bucketGen.Load()
 	a.mu.RUnlock()
 	if hit {
 		return entry.public
@@ -528,7 +627,19 @@ func (a *Auth) IsPublicRead(bucketName string) bool {
 	pub := err == nil && b.Visibility == meta.VisibilityPublicRead
 
 	a.mu.Lock()
-	a.publicBucketCache[bucketName] = publicBucketEntry{public: pub, expiresAt: now.Add(bucketPublicCacheTTL)}
+	if a.bucketGen.Load() == gen {
+		if _, exists := a.publicBucketCache[bucketName]; !exists && len(a.publicBucketCache) >= publicBucketCacheMax {
+			for name, e := range a.publicBucketCache {
+				if now.After(e.expiresAt) {
+					delete(a.publicBucketCache, name)
+				}
+			}
+			if len(a.publicBucketCache) >= publicBucketCacheMax {
+				a.publicBucketCache = make(map[string]publicBucketEntry)
+			}
+		}
+		a.publicBucketCache[bucketName] = publicBucketEntry{public: pub, expiresAt: now.Add(bucketPublicCacheTTL)}
+	}
 	a.mu.Unlock()
 	return pub
 }

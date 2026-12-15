@@ -620,6 +620,55 @@ func TestChunkedReader_TrailerMustMatchDeclaration(t *testing.T) {
 	}
 }
 
+func TestChunkedReader_SignedTrailersCanonicalOrderAndCase(t *testing.T) {
+	data := testData(1024)
+	signer := testSigner()
+
+	// Build a streaming body whose trailers arrive unsorted, mixed-case, and
+	// with surrounding whitespace, while the signature is computed over the
+	// canonical sorted lower-case form.
+	cp := *signer
+	var body bytes.Buffer
+	sumData := sha256.Sum256(data)
+	c1Sig := cp.chunkSignature(sumData[:])
+	cp.prev = c1Sig
+	body.WriteString(strconv.FormatInt(int64(len(data)), 16) + ";chunk-signature=" + c1Sig + "\r\n")
+	body.Write(data)
+	body.WriteString("\r\n")
+
+	sumEmpty := sha256.Sum256(nil)
+	c2Sig := cp.chunkSignature(sumEmpty[:])
+	cp.prev = c2Sig
+	body.WriteString("0;chunk-signature=" + c2Sig + "\r\n")
+
+	// Unsorted and mixed-case on the wire:
+	body.WriteString("X-Amz-Checksum-SHA256:  def456  \r\n")
+	body.WriteString("X-Amz-Checksum-CRC32:  abc123 \r\n")
+
+	// Canonical form: sorted by lowercase name, trimmed values:
+	canonical := "x-amz-checksum-crc32:abc123\nx-amz-checksum-sha256:def456\n"
+	sumTrailer := sha256.Sum256([]byte(canonical))
+	tSig := cp.trailerSignature(sumTrailer[:])
+	body.WriteString(trailerSignatureName + ":" + tSig + "\r\n\r\n")
+
+	p := trailerPayload(len(data), true, "x-amz-checksum-sha256", "x-amz-checksum-crc32")
+	cr := newChunkedReader(io.NopCloser(&body), p, signer)
+	var got trailerCapture
+	cr.SetTrailerHandler(got.handler)
+
+	out, err := decodeAll(cr)
+	if err != nil {
+		t.Fatalf("decodeAll: %v", err)
+	}
+	if !bytes.Equal(out, data) {
+		t.Fatal("decoded payload mismatch")
+	}
+	if len(got.names) != 2 || got.names[0] != "x-amz-checksum-crc32" || got.values[0] != "abc123" ||
+		got.names[1] != "x-amz-checksum-sha256" || got.values[1] != "def456" {
+		t.Fatalf("unexpected delivered trailers: names=%v values=%v", got.names, got.values)
+	}
+}
+
 // A trailer with nobody to verify it is refused, never accepted unchecked.
 func TestChunkedReader_TrailerWithoutHandlerRefused(t *testing.T) {
 	data := testData(10)

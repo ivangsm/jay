@@ -15,7 +15,9 @@ package auth
 
 import (
 	"encoding/hex"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -224,9 +226,176 @@ func TestCheckPresignWindow(t *testing.T) {
 	if err := checkPresignWindow(signedAt, overCeiling, now); err == nil {
 		t.Fatal("X-Amz-Expires above the 7-day ceiling accepted")
 	}
-	for _, bad := range []string{"", "0", "-1", "abc", "3600.5"} {
+	for _, bad := range []string{"", "0", "-1", "abc", "3600.5", "9223372037", "18446744074", "9223372036854775807"} {
 		if err := checkPresignWindow(signedAt, bad, now); err == nil {
 			t.Fatalf("X-Amz-Expires %q accepted", bad)
+		}
+	}
+}
+
+func TestPresignedSigV4_ChecksAccountBeforeReadingBody(t *testing.T) {
+	db := openTestDB(t)
+	acc, tok := seedToken(t, db, "susp-presign-tok", "susp-presign-sec", nil)
+	acc.Status = "suspended"
+	if err := db.CreateAccount(acc); err != nil {
+		t.Fatalf("suspend account: %v", err)
+	}
+	a := New(db)
+
+	now := time.Now().UTC()
+	amzDate := now.Format(amzDateFormat)
+	dateStamp := now.Format(amzDateStampFormat)
+	region := "us-east-1"
+	payloadHash := sha256Hex("payload")
+
+	rawQuery := "X-Amz-Algorithm=" + sigV4Algorithm +
+		"&X-Amz-Credential=" + tok.TokenID + "%2F" + dateStamp + "%2F" + region + "%2Fs3%2Faws4_request" +
+		"&X-Amz-Date=" + amzDate +
+		"&X-Amz-Expires=3600" +
+		"&X-Amz-SignedHeaders=host%3Bx-amz-content-sha256"
+
+	body := &failOnReadBody{}
+	req := httptest.NewRequest(http.MethodPut, "http://jay.test/dst/key?"+rawQuery, body)
+	req.ContentLength = 7
+	req.Header.Set("x-amz-content-sha256", payloadHash)
+
+	cr := buildCanonicalRequestFrom(req, "host;x-amz-content-sha256", rawQuery, payloadHash)
+	sts := buildStringToSign(dateStamp, amzDate, region, cr)
+	sig := hex.EncodeToString(hmacSHA256(deriveSigningKey("susp-presign-sec", dateStamp, region, sigV4Service), []byte(sts)))
+	req.URL.RawQuery = rawQuery + "&X-Amz-Signature=" + sig
+
+	_, err := a.AuthenticatePresignedSigV4(req)
+	if !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("want ErrAccessDenied for suspended account, got %v", err)
+	}
+	if body.readCalled {
+		t.Fatal("verifyPayloadHash read request body despite suspended account")
+	}
+}
+
+func TestSigV4_UnsignedCopyHeadersRejected(t *testing.T) {
+	sensitiveHeaders := []string{
+		"x-amz-copy-source",
+		"x-amz-copy-source-range",
+		"x-amz-metadata-directive",
+		"x-amz-copy-source-if-match",
+	}
+
+	t.Run("presigned SigV4", func(t *testing.T) {
+		db := openTestDB(t)
+		_, tok := seedToken(t, db, "tok-presign", "sec-presign", nil)
+		a := New(db)
+
+		for _, hdr := range sensitiveHeaders {
+			t.Run(hdr, func(t *testing.T) {
+				query, err := PresignQuery(PresignInput{
+					AccessKeyID: tok.TokenID,
+					SecretKey:   "sec-presign",
+					Region:      "us-east-1",
+					Method:      http.MethodPut,
+					Host:        "jay.test",
+					Path:        "/dst/key",
+					Expires:     time.Hour,
+				})
+				if err != nil {
+					t.Fatalf("PresignQuery: %v", err)
+				}
+				req := httptest.NewRequest(http.MethodPut, "http://jay.test/dst/key?"+query, nil)
+				req.Header.Set(hdr, "val")
+
+				_, err = a.AuthenticatePresignedSigV4(req)
+				if !errors.Is(err, ErrInvalidCredentials) {
+					t.Fatalf("want ErrInvalidCredentials, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "signed headers must cover "+hdr) {
+					t.Fatalf("unexpected error message: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("header SigV4", func(t *testing.T) {
+		db := openTestDB(t)
+		_, tok := seedToken(t, db, "tok-hdr", "sec-hdr", nil)
+		a := New(db)
+
+		now := time.Now().UTC()
+		amzDate := now.Format(amzDateFormat)
+		dateStamp := now.Format(amzDateStampFormat)
+		region := "us-east-1"
+
+		for _, hdr := range sensitiveHeaders {
+			t.Run(hdr, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPut, "http://jay.test/dst/key", nil)
+				req.Header.Set("X-Amz-Date", amzDate)
+				req.Header.Set("X-Amz-Content-Sha256", unsignedPayload)
+				req.Header.Set(hdr, "val")
+
+				signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+				cr := buildCanonicalRequest(req, signedHeaders)
+				sts := buildStringToSign(dateStamp, amzDate, region, cr)
+				sig := hex.EncodeToString(hmacSHA256(deriveSigningKey("sec-hdr", dateStamp, region, sigV4Service), []byte(sts)))
+				req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+tok.TokenID+"/"+dateStamp+"/"+region+"/s3/aws4_request, SignedHeaders="+signedHeaders+", Signature="+sig)
+
+				_, err := a.AuthenticateSigV4(req)
+				if !errors.Is(err, ErrInvalidCredentials) {
+					t.Fatalf("want ErrInvalidCredentials, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "signed headers must cover "+hdr) {
+					t.Fatalf("unexpected error message: %v", err)
+				}
+			})
+		}
+
+		t.Run("accepted when signed", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "http://jay.test/dst/key", nil)
+			req.Header.Set("X-Amz-Date", amzDate)
+			req.Header.Set("X-Amz-Content-Sha256", unsignedPayload)
+			req.Header.Set("x-amz-copy-source", "/src/obj")
+			req.Header.Set("x-amz-metadata-directive", "REPLACE")
+
+			signedHeaders := "host;x-amz-content-sha256;x-amz-copy-source;x-amz-date;x-amz-metadata-directive"
+			cr := buildCanonicalRequest(req, signedHeaders)
+			sts := buildStringToSign(dateStamp, amzDate, region, cr)
+			sig := hex.EncodeToString(hmacSHA256(deriveSigningKey("sec-hdr", dateStamp, region, sigV4Service), []byte(sts)))
+			req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+tok.TokenID+"/"+dateStamp+"/"+region+"/s3/aws4_request, SignedHeaders="+signedHeaders+", Signature="+sig)
+
+			if _, err := a.AuthenticateSigV4(req); err != nil {
+				t.Fatalf("expected valid signed request, got %v", err)
+			}
+		})
+	})
+}
+
+func TestPresignQuery_SubSecondExpiresRoundsUpToOneSecond(t *testing.T) {
+	db := openTestDB(t)
+	_, tok := seedToken(t, db, "tok-subsec", "sec-subsec", nil)
+	a := New(db)
+
+	for _, ttl := range []time.Duration{time.Nanosecond, 500 * time.Millisecond, 999 * time.Millisecond} {
+		query, err := PresignQuery(PresignInput{
+			AccessKeyID: tok.TokenID,
+			SecretKey:   "sec-subsec",
+			Region:      "us-east-1",
+			Method:      http.MethodGet,
+			Host:        "jay.test",
+			Path:        "/bkt/a:b@c+d",
+			Expires:     ttl,
+		})
+		if err != nil {
+			t.Fatalf("PresignQuery(%v): %v", ttl, err)
+		}
+		if !strings.Contains(query, "X-Amz-Expires=1") {
+			t.Fatalf("PresignQuery(%v) = %q, want X-Amz-Expires=1", ttl, query)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "http://jay.test/bkt/a%3Ab%40c%2Bd?"+query, nil)
+		got, err := a.AuthenticatePresignedSigV4(req)
+		if err != nil {
+			t.Fatalf("AuthenticatePresignedSigV4(%v): %v", ttl, err)
+		}
+		if got.TokenID != tok.TokenID {
+			t.Fatalf("token = %q, want %q", got.TokenID, tok.TokenID)
 		}
 	}
 }

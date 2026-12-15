@@ -150,6 +150,9 @@ func (a *Auth) AuthenticatePresignedSigV4(r *http.Request) (*meta.Token, error) 
 			return nil, fmt.Errorf("%w: signed header %q is missing from the request", ErrInvalidCredentials, h)
 		}
 	}
+	if err := validateSensitiveHeadersSigned(r, signed); err != nil {
+		return nil, err
+	}
 
 	token, err := a.GetTokenCached(accessKey)
 	if err != nil {
@@ -187,9 +190,14 @@ func (a *Auth) AuthenticatePresignedSigV4(r *http.Request) (*meta.Token, error) 
 		return nil, ErrInvalidCredentials
 	}
 
+	// Verify account before reading/hashing potentially large request bodies.
+	if err := a.CheckAccountActive(token.AccountID); err != nil {
+		return nil, err
+	}
+
 	// A signed payload hash is a promise about the body; check it, same as the
-	// header form does. Only reached after the signature verified, so an
-	// unauthenticated caller can never make jay buffer a body.
+	// header form does. Only reached after the signature and account verified, so
+	// an unauthenticated or suspended caller can never make jay buffer a body.
 	//
 	// Called unconditionally, not behind `payloadHash != unsignedPayload`:
 	// verifyPayloadHash skips UNSIGNED-PAYLOAD on its own, and it is also
@@ -197,10 +205,6 @@ func (a *Auth) AuthenticatePresignedSigV4(r *http.Request) (*meta.Token, error) 
 	// framing just as a header-signed one can, but only the header form has a
 	// request signature to seed the chunk chain with, so only it is decoded.
 	if err := verifyPayloadHash(r, payloadHash); err != nil {
-		return nil, err
-	}
-
-	if err := a.CheckAccountActive(token.AccountID); err != nil {
 		return nil, err
 	}
 
@@ -215,11 +219,12 @@ func checkPresignWindow(signedAt time.Time, expiresParam string, now time.Time) 
 	if err != nil || expiresSecs <= 0 {
 		return fmt.Errorf("%w: invalid X-Amz-Expires", ErrInvalidCredentials)
 	}
-	expires := time.Duration(expiresSecs) * time.Second
-	if expires > MaxPresignExpiry {
+	const maxExpiresSecs = int64(MaxPresignExpiry / time.Second)
+	if expiresSecs > maxExpiresSecs {
 		return fmt.Errorf("%w: X-Amz-Expires exceeds the maximum of %d seconds",
-			ErrInvalidCredentials, int64(MaxPresignExpiry.Seconds()))
+			ErrInvalidCredentials, maxExpiresSecs)
 	}
+	expires := time.Duration(expiresSecs) * time.Second
 	if signedAt.After(now.Add(maxClockSkew)) {
 		return fmt.Errorf("%w: presigned URL is dated in the future", ErrInvalidCredentials)
 	}
@@ -376,13 +381,19 @@ func PresignQuery(in PresignInput) (string, error) {
 	amzDate := now.Format(amzDateFormat)
 	dateStamp := now.Format(amzDateStampFormat)
 
+	expiresSecs := int64(in.Expires / time.Second)
+	if expiresSecs == 0 {
+		// Round sub-second positive TTLs up to 1s so X-Amz-Expires is never 0.
+		expiresSecs = 1
+	}
+
 	values := url.Values{}
 	values.Set("X-Amz-Algorithm", sigV4Algorithm)
 	values.Set("X-Amz-Credential", strings.Join([]string{
 		in.AccessKeyID, dateStamp, in.Region, sigV4Service, sigV4Terminator,
 	}, "/"))
 	values.Set("X-Amz-Date", amzDate)
-	values.Set("X-Amz-Expires", strconv.FormatInt(int64(in.Expires.Seconds()), 10))
+	values.Set("X-Amz-Expires", strconv.FormatInt(expiresSecs, 10))
 	values.Set("X-Amz-SignedHeaders", "host")
 
 	// Emit exactly the canonical form, so the query in the URL and the query in

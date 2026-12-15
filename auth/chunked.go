@@ -47,6 +47,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -649,7 +650,6 @@ func (c *ChunkedReader) finishStream() error {
 type trailerField struct {
 	name  string // lower-cased
 	value string // surrounding whitespace trimmed
-	raw   string // the line exactly as sent, without its terminator
 }
 
 // readTrailerSection reads everything after the final chunk header, which must
@@ -704,7 +704,7 @@ func (c *ChunkedReader) parseTrailers(rest []byte) ([]trailerField, error) {
 			signed = true
 			continue
 		}
-		fields = append(fields, trailerField{name: name, value: strings.TrimSpace(value), raw: line})
+		fields = append(fields, trailerField{name: name, value: strings.TrimSpace(value)})
 	}
 
 	if err := c.checkDeclared(fields); err != nil {
@@ -723,9 +723,14 @@ func (c *ChunkedReader) parseTrailers(rest []byte) ([]trailerField, error) {
 			return nil, chunkedErr(ErrChunkedBodyMalformed,
 				"%s is not 64 hex digits", trailerSignatureName)
 		}
+		slices.SortFunc(fields, func(a, b trailerField) int {
+			return strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name))
+		})
 		var canonical strings.Builder
 		for _, f := range fields {
-			canonical.WriteString(f.raw)
+			canonical.WriteString(strings.ToLower(f.name))
+			canonical.WriteByte(':')
+			canonical.WriteString(strings.TrimSpace(f.value))
 			canonical.WriteByte('\n')
 		}
 		sum := sha256.Sum256([]byte(canonical.String()))
