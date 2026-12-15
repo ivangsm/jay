@@ -93,9 +93,9 @@ func (db *DB) Backup(w io.Writer) error {
 
 func (db *DB) bootstrap() error {
 	return db.bolt.Update(func(tx *bolt.Tx) error {
-		// bucketMultipart is created here (not lazily on each CreateMultipartUpload)
-		// so the multipart hot path never needs an extra write transaction.
-		for _, name := range [][]byte{bucketAccounts, bucketBuckets, bucketBucketsID, bucketTokens, bucketSys, bucketMultipart} {
+		// bucketMultipart and bucketMultipartParts are created here (not lazily on each
+		// upload/part write) so the multipart hot path never needs extra bucket setup.
+		for _, name := range [][]byte{bucketAccounts, bucketBuckets, bucketBucketsID, bucketTokens, bucketSys, bucketMultipart, bucketMultipartParts} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return fmt.Errorf("meta: create bucket %s: %w", name, err)
 			}

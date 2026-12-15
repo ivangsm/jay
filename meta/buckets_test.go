@@ -244,3 +244,46 @@ func TestUpdateBucketVisibility(t *testing.T) {
 		t.Fatalf("want ErrBucketNotFound, got %v", err)
 	}
 }
+
+func TestDeleteBucket_RefusesActiveMultipartUploads(t *testing.T) {
+	db := openBucketsTestDB(t)
+
+	for _, activeState := range []string{"initiated", "active", "completing"} {
+		b := &Bucket{ID: uuid.New().String(), Name: "mp-" + activeState, Status: "active"}
+		if err := db.CreateBucket(b); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		up := &MultipartUpload{
+			UploadID:  uuid.New().String(),
+			BucketID:  b.ID,
+			ObjectKey: "k",
+			State:     activeState,
+		}
+		if err := db.CreateMultipartUpload(up); err != nil {
+			t.Fatalf("CreateMultipartUpload(%s): %v", activeState, err)
+		}
+		if err := db.DeleteBucket(b.Name); !errors.Is(err, ErrBucketNotEmpty) {
+			t.Fatalf("state %s: DeleteBucket got %v, want ErrBucketNotEmpty", activeState, err)
+		}
+	}
+
+	// Completed and aborted uploads must not block DeleteBucket.
+	for _, terminalState := range []string{"completed", "aborted"} {
+		b := &Bucket{ID: uuid.New().String(), Name: "mp-" + terminalState, Status: "active"}
+		if err := db.CreateBucket(b); err != nil {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		up := &MultipartUpload{
+			UploadID:  uuid.New().String(),
+			BucketID:  b.ID,
+			ObjectKey: "k",
+			State:     terminalState,
+		}
+		if err := db.CreateMultipartUpload(up); err != nil {
+			t.Fatalf("CreateMultipartUpload(%s): %v", terminalState, err)
+		}
+		if err := db.DeleteBucket(b.Name); err != nil {
+			t.Fatalf("state %s: DeleteBucket unexpected error: %v", terminalState, err)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -884,6 +885,85 @@ func TestBackup_Prune_RecentFilesKept(t *testing.T) {
 	}
 }
 
+func TestBackup_Prune_KeepsNewestByModTimeAndIgnoresNonBackups(t *testing.T) {
+	db, _ := openTestDB(t)
+	backupDir := t.TempDir()
+	bm := NewBackupManager(db, backupDir, t.TempDir(), discardLogger())
+
+	now := time.Now()
+	// Intentionally name the newest file lexicographically first ("jay-a.db")
+	// and the oldest file lexicographically last ("jay-d.db") to verify Prune
+	// sorts by ModTime rather than directory order.
+	files := []struct {
+		name string
+		age  time.Duration
+	}{
+		{"jay-a.db", 26 * time.Hour}, // newest among expired
+		{"jay-b.db", 30 * time.Hour},
+		{"jay-c.db", 48 * time.Hour},
+		{"jay-d.db", 72 * time.Hour}, // oldest
+	}
+	for _, f := range files {
+		p := filepath.Join(backupDir, f.name)
+		if err := os.WriteFile(p, []byte("backup"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f.name, err)
+		}
+		ts := now.Add(-f.age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("chtimes %s: %v", f.name, err)
+		}
+	}
+
+	// Non-backup and temp files must neither be counted against minKeep nor deleted.
+	tmpFile := filepath.Join(backupDir, ".jay-backup-123.tmp")
+	noteFile := filepath.Join(backupDir, "README.txt")
+	for _, extra := range []string{tmpFile, noteFile} {
+		if err := os.WriteFile(extra, []byte("keep"), 0o600); err != nil {
+			t.Fatalf("write extra: %v", err)
+		}
+		old := now.Add(-96 * time.Hour)
+		_ = os.Chtimes(extra, old, old)
+	}
+
+	removed, err := bm.Prune(24*time.Hour, 2)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+
+	// The 2 newest backups (jay-a.db, jay-b.db) and the non-backup files must remain.
+	for _, mustExist := range []string{"jay-a.db", "jay-b.db", ".jay-backup-123.tmp", "README.txt"} {
+		if _, err := os.Stat(filepath.Join(backupDir, mustExist)); err != nil {
+			t.Errorf("%s should still exist: %v", mustExist, err)
+		}
+	}
+	for _, mustBeGone := range []string{"jay-c.db", "jay-d.db"} {
+		if _, err := os.Stat(filepath.Join(backupDir, mustBeGone)); !os.IsNotExist(err) {
+			t.Errorf("%s should have been pruned, stat err=%v", mustBeGone, err)
+		}
+	}
+}
+
+func TestBackup_Run_AtomicNoTempFilesLeft(t *testing.T) {
+	db, _ := openTestDB(t)
+	backupDir := t.TempDir()
+	bm := NewBackupManager(db, backupDir, t.TempDir(), discardLogger())
+
+	path, err := bm.Run()
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || filepath.Join(backupDir, entries[0].Name()) != path {
+		t.Fatalf("expected only %s in backupDir, got %d entries", path, len(entries))
+	}
+}
+
 // ── Scrubber ──────────────────────────────────────────────────────────────────
 
 // createActiveObject creates a bucket plus an active object whose physical
@@ -1397,4 +1477,192 @@ func TestQuarantine_PurgeAll_Empty(t *testing.T) {
 	if count != 0 {
 		t.Errorf("PurgeAll on empty DB: got count=%d, want 0", count)
 	}
+}
+
+func TestScrubber_ApplyQuarantines_SkipsOverwrittenObject(t *testing.T) {
+	db, st := openTestDB(t)
+
+	bucketID := uuid.New().String()
+	b := &meta.Bucket{ID: bucketID, Name: "overwrite-bucket-" + bucketID, Status: "active"}
+	if err := db.CreateBucket(b); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	key := "reused-key"
+	oldID := uuid.New().String()
+	oldContent := []byte("old-version-bytes")
+	oldSum, oldSize, oldLoc, err := st.WriteObject(bucketID, oldID, bytes.NewReader(oldContent))
+	if err != nil {
+		t.Fatalf("WriteObject old: %v", err)
+	}
+	if _, err := db.PutObjectMeta(&meta.Object{
+		BucketID:       bucketID,
+		Key:            key,
+		ObjectID:       oldID,
+		State:          "active",
+		SizeBytes:      oldSize,
+		ChecksumSHA256: oldSum,
+		LocationRef:    oldLoc,
+	}); err != nil {
+		t.Fatalf("PutObjectMeta old: %v", err)
+	}
+
+	// Overwrite the same key with a new valid object before scrub commits quarantine.
+	newID := uuid.New().String()
+	newContent := []byte("new-valid-version-bytes")
+	newSum, newSize, newLoc, err := st.WriteObject(bucketID, newID, bytes.NewReader(newContent))
+	if err != nil {
+		t.Fatalf("WriteObject new: %v", err)
+	}
+	if _, err := db.PutObjectMeta(&meta.Object{
+		BucketID:       bucketID,
+		Key:            key,
+		ObjectID:       newID,
+		State:          "active",
+		SizeBytes:      newSize,
+		ChecksumSHA256: newSum,
+		LocationRef:    newLoc,
+	}); err != nil {
+		t.Fatalf("PutObjectMeta new: %v", err)
+	}
+
+	s := newTestScrubber(db, st)
+	m := NewMetrics()
+	s.SetMetrics(m)
+
+	// Invoke applyQuarantines with stale action referencing oldID (and oldLoc).
+	s.applyQuarantines(*b, []quarantineAction{{
+		key:         key,
+		objectID:    oldID,
+		locationRef: oldLoc,
+		isMismatch:  true,
+	}})
+
+	cur, err := db.GetObjectMetaAny(bucketID, key)
+	if err != nil {
+		t.Fatalf("GetObjectMetaAny: %v", err)
+	}
+	if cur.State != "active" {
+		t.Fatalf("overwritten object state = %q, want active", cur.State)
+	}
+	if cur.ObjectID != newID {
+		t.Fatalf("overwritten object ID = %q, want %q", cur.ObjectID, newID)
+	}
+	if m.ObjectsQuarantined.Load() != 0 {
+		t.Fatalf("ObjectsQuarantined = %d, want 0", m.ObjectsQuarantined.Load())
+	}
+
+	// New physical file must remain intact on disk.
+	match, _, err := st.VerifyChecksum(newLoc, newSum)
+	if err != nil || !match {
+		t.Fatalf("new object file corrupted or missing: match=%v err=%v", match, err)
+	}
+	// Old file must not have been quarantined either (stale action was skipped).
+	oldAbs, err := st.SafePath(oldLoc)
+	if err != nil {
+		t.Fatalf("SafePath old: %v", err)
+	}
+	if _, err := os.Stat(oldAbs); err != nil {
+		t.Fatalf("old physical file should not have been touched on skipped quarantine: %v", err)
+	}
+}
+
+func TestMaintenance_ConcurrentStopWithDBClose(t *testing.T) {
+	dir := t.TempDir()
+	db, err := meta.Open(filepath.Join(dir, "meta", "test.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetSigningSecret("test-signing-secret-at-least-32-chars!!")
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+
+	bucketID := uuid.New().String()
+	b := &meta.Bucket{ID: bucketID, Name: "shutdown-race-" + bucketID, Status: "active"}
+	if err := db.CreateBucket(b); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// Write a 52 MiB object so VerifyChecksumRateLimitedCtx exhausts the 50 MiB
+	// limiter burst and blocks in limiter.WaitN(ctx, ...) until Stop() cancels ctx.
+	const bigSize = 52 << 20
+	objID := uuid.New().String()
+	sum, size, loc, err := st.WriteObject(bucketID, objID, io.LimitReader(zeroReader{}, bigSize))
+	if err != nil {
+		t.Fatalf("WriteObject: %v", err)
+	}
+	if _, err := db.PutObjectMeta(&meta.Object{
+		BucketID:       bucketID,
+		Key:            "big.bin",
+		ObjectID:       objID,
+		State:          "active",
+		SizeBytes:      size,
+		ChecksumSHA256: sum,
+		LocationRef:    loc,
+	}); err != nil {
+		t.Fatalf("PutObjectMeta: %v", err)
+	}
+
+	gc := NewGC(dir, db, st, discardLogger(), time.Hour)
+	gc.deletionCooldown = 0
+	s := NewScrubber(db, st, discardLogger(), time.Hour, 1024, 100)
+
+	gc.Start()
+	s.Start()
+
+	// Trigger immediate GC pass.
+	gc.NotifyDeletion()
+
+	// Trigger scrub in background and wait until the rate limiter burst is
+	// exhausted (proving VerifyChecksumRateLimitedCtx is blocked on s.ctx).
+	scrubDone := make(chan ScrubResult, 1)
+	go func() {
+		scrubDone <- s.RunIncremental(100)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for s.bytesLimiter.Tokens() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for VerifyChecksumRateLimitedCtx to exhaust burst")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	stopStart := time.Now()
+	var stopWG sync.WaitGroup
+	stopWG.Go(gc.Stop)
+	stopWG.Go(s.Stop)
+	stopWG.Wait()
+
+	res := <-scrubDone
+	if elapsed := time.Since(stopStart); elapsed >= 2*time.Second {
+		t.Fatalf("Stop() + canceled scrub took %v, want < 2s", elapsed)
+	}
+	if res.Errors != 0 {
+		t.Fatalf("canceled scrub recorded %d errors, want 0", res.Errors)
+	}
+	if cov := s.Coverage(); cov.LastFullScan != "" {
+		t.Fatalf("canceled scrub falsely stamped LastFullScan=%q", cov.LastFullScan)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	// Verify Scrubber can be restarted cleanly after Stop (fresh ctx/quit).
+	db2, st2 := openTestDB(t)
+	s2 := NewScrubber(db2, st2, discardLogger(), time.Hour, 0, 10)
+	s2.Start()
+	s2.Stop()
+	s2.Start()
+	s2.Stop()
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }

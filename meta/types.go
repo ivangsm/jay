@@ -31,6 +31,10 @@ type Bucket struct {
 	Status     string         `json:"status"` // "active", "deleting"
 }
 
+// MinSigningSecretLen is the minimum acceptable length (in bytes) for
+// JAY_SIGNING_SECRET, matching the server's startup check.
+const MinSigningSecretLen = minSigningSecretLen
+
 // Object is one stored blob: where its bytes live, what they hash to, and the
 // metadata that came with them.
 //
@@ -46,6 +50,7 @@ type Object struct {
 	ETag            string            `json:"etag"`
 	ChecksumSHA256  string            `json:"checksum_sha256"`
 	LocationRef     string            `json:"location_ref"`
+	QuarantineRef   string            `json:"quarantine_ref,omitempty"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
 	MetadataHeaders map[string]string `json:"metadata_headers,omitempty"`
@@ -70,14 +75,16 @@ type Token struct {
 
 // MultipartUpload tracks an in-progress multipart upload.
 type MultipartUpload struct {
-	UploadID    string          `json:"upload_id"`
-	BucketID    string          `json:"bucket_id"`
-	ObjectKey   string          `json:"object_key"`
-	ContentType string          `json:"content_type,omitempty"`
-	InitiatedBy string          `json:"initiated_by"`
-	CreatedAt   time.Time       `json:"created_at"`
-	State       string          `json:"state"` // "initiated", "completed", "aborted"
-	Parts       []MultipartPart `json:"parts,omitempty"`
+	UploadID        string            `json:"upload_id"`
+	BucketID        string            `json:"bucket_id"`
+	ObjectKey       string            `json:"object_key"`
+	ContentType     string            `json:"content_type,omitempty"`
+	MetadataHeaders map[string]string `json:"metadata_headers,omitempty"`
+	InitiatedBy     string            `json:"initiated_by"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at,omitzero"`
+	State           string            `json:"state"` // "initiated", "completing", "completed", "aborted"
+	Parts           []MultipartPart   `json:"parts,omitempty"`
 }
 
 // MultipartPart represents a single part in a multipart upload.
@@ -87,6 +94,7 @@ type MultipartPart struct {
 	ETag           string    `json:"etag"`
 	ChecksumSHA256 string    `json:"checksum_sha256"`
 	LocationRef    string    `json:"location_ref"`
+	Token          string    `json:"token,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 }
 

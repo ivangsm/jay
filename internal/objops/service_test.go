@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 	"uuid"
@@ -246,5 +248,279 @@ func TestPutObject_MaxObjectSize(t *testing.T) {
 	if _, err := svc.PutObject(ctx, tok, "bkt", "unlimited.bin", "application/octet-stream",
 		bytes.NewReader(bytes.Repeat([]byte("a"), 1024)), objops.PutOptions{}, putID); err != nil {
 		t.Fatalf("put with limit disabled: %v", err)
+	}
+}
+
+func setupTestServiceWithDir(t *testing.T) (*objops.Service, *meta.DB, *meta.Token, *meta.Bucket, string) {
+	t.Helper()
+	dir := t.TempDir()
+
+	db, err := meta.Open(filepath.Join(dir, "jay.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetSigningSecret("test-signing-secret-at-least-32-chars-long!")
+	t.Cleanup(func() { _ = db.Close() })
+
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+
+	acc := &meta.Account{AccountID: uuid.New().String(), Name: "test", Status: "active"}
+	if err := db.CreateAccount(acc); err != nil {
+		t.Fatal(err)
+	}
+	tok := &meta.Token{
+		TokenID:        "tok-1",
+		AccountID:      acc.AccountID,
+		Name:           "t",
+		SecretHash:     "ignored",
+		AllowedActions: meta.AllActions,
+		Status:         "active",
+	}
+	if err := db.CreateToken(tok); err != nil {
+		t.Fatal(err)
+	}
+	bkt := &meta.Bucket{
+		ID:             uuid.New().String(),
+		Name:           "bkt",
+		OwnerAccountID: acc.AccountID,
+		Visibility:     "private",
+		Status:         "active",
+	}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatal(err)
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return objops.New(db, st, log), db, tok, bkt, dir
+}
+
+func countFiles(t *testing.T, root string) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !d.IsDir() {
+			count++
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return count
+}
+
+func TestPutObject_SanitizesAndFiltersUserMetadata(t *testing.T) {
+	svc, db, tok, bkt := setupTestService(t)
+	putID := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID, Action: meta.ActionObjectPut}
+
+	obj, err := svc.PutObject(context.Background(), tok, bkt.Name, "meta.txt", "text/plain",
+		bytes.NewReader([]byte("hi")), objops.PutOptions{
+			UserMetadata: map[string]string{
+				"X-Amz-Meta-Author":    "alice\r\nX-Injected: evil\x00",
+				"x-amz-meta-clean\r\n": "val\tkeep\x07strip",
+				"x-amz-meta-bad:colon": "ignored",
+				"x-amz-meta-space key": "ignored",
+				"x-amz-meta-":          "ignored",
+				"Set-Cookie":           "evil=1",
+				"x-custom":             "ignored",
+			},
+		}, putID)
+	if err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+
+	want := map[string]string{
+		"x-amz-meta-author": "aliceX-Injected: evil",
+		"x-amz-meta-clean":  "val\tkeepstrip",
+	}
+	if len(obj.MetadataHeaders) != len(want) {
+		t.Fatalf("MetadataHeaders = %+v, want %+v", obj.MetadataHeaders, want)
+	}
+	for k, v := range want {
+		if obj.MetadataHeaders[k] != v {
+			t.Fatalf("MetadataHeaders[%q] = %q, want %q", k, obj.MetadataHeaders[k], v)
+		}
+	}
+
+	stored, err := db.GetObjectMeta(bkt.ID, "meta.txt")
+	if err != nil {
+		t.Fatalf("GetObjectMeta: %v", err)
+	}
+	if len(stored.MetadataHeaders) != len(want) || stored.MetadataHeaders["x-amz-meta-author"] != want["x-amz-meta-author"] ||
+		stored.MetadataHeaders["x-amz-meta-clean"] != want["x-amz-meta-clean"] {
+		t.Fatalf("stored MetadataHeaders = %+v, want %+v", stored.MetadataHeaders, want)
+	}
+}
+
+type cancelMidStreamReader struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *cancelMidStreamReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 1 {
+		n := copy(p, "chunk-1-")
+		return n, nil
+	}
+	r.cancel()
+	n := copy(p, "chunk-2-")
+	return n, nil
+}
+
+func TestContextCancellation_EarlyAndMidStream(t *testing.T) {
+	svc, db, tok, bkt, dir := setupTestServiceWithDir(t)
+	putID := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID, Action: meta.ActionObjectPut}
+	getID := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID, Action: meta.ActionObjectGet}
+	delID := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID, Action: meta.ActionObjectDelete}
+
+	// Seed one existing object so GetObject / HeadObject / DeleteObject have a target.
+	if _, err := svc.PutObject(context.Background(), tok, bkt.Name, "existing.txt", "text/plain",
+		bytes.NewReader([]byte("stay")), objops.PutOptions{}, putID); err != nil {
+		t.Fatal(err)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := svc.PutObject(cancelledCtx, tok, bkt.Name, "early.txt", "text/plain",
+		bytes.NewReader([]byte("nope")), objops.PutOptions{}, putID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("PutObject cancelled: want context.Canceled, got %v", err)
+	}
+	if _, err := svc.GetObject(cancelledCtx, tok, bkt.Name, "existing.txt", io.Discard, getID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetObject cancelled: want context.Canceled, got %v", err)
+	}
+	if _, err := svc.HeadObject(cancelledCtx, tok, bkt.Name, "existing.txt", getID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("HeadObject cancelled: want context.Canceled, got %v", err)
+	}
+	if err := svc.DeleteObject(cancelledCtx, tok, bkt.Name, "existing.txt", delID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteObject cancelled: want context.Canceled, got %v", err)
+	}
+	if _, err := svc.DeleteObjectsBatch(cancelledCtx, tok, bkt.Name, []string{"existing.txt"}, delID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteObjectsBatch cancelled: want context.Canceled, got %v", err)
+	}
+	if _, err := db.GetObjectMeta(bkt.ID, "existing.txt"); err != nil {
+		t.Fatalf("existing object should still exist after cancelled deletes: %v", err)
+	}
+
+	// Mid-stream cancellation during PutObject must abort, leave no metadata, and
+	// leave no temp or bucket files behind.
+	filesBefore := countFiles(t, filepath.Join(dir, "buckets", bkt.ID, "objects"))
+	midCtx, midCancel := context.WithCancel(context.Background())
+	_, err := svc.PutObject(midCtx, tok, bkt.Name, "midstream.bin", "application/octet-stream",
+		&cancelMidStreamReader{cancel: midCancel}, objops.PutOptions{}, putID)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-stream PutObject: want context.Canceled, got %v", err)
+	}
+	if _, err := db.GetObjectMeta(bkt.ID, "midstream.bin"); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("cancelled mid-stream PutObject committed metadata: %v", err)
+	}
+	if filesAfter := countFiles(t, filepath.Join(dir, "buckets", bkt.ID, "objects")); filesAfter != filesBefore {
+		t.Fatalf("object files leaked: before=%d after=%d", filesBefore, filesAfter)
+	}
+	if tmpCount := countFiles(t, filepath.Join(dir, "tmp")); tmpCount != 0 {
+		t.Fatalf("temp files leaked in tmp/: %d", tmpCount)
+	}
+}
+
+func TestDeleteObjectsBatch(t *testing.T) {
+	svc, db, tok, bkt, dir := setupTestServiceWithDir(t)
+	ctx := context.Background()
+	putID := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID, Action: meta.ActionObjectPut}
+
+	for _, key := range []string{"allowed/1.txt", "allowed/2.txt", "allowed/denied-policy.txt", "protected/keep.txt"} {
+		if _, err := svc.PutObject(ctx, tok, bkt.Name, key, "text/plain",
+			bytes.NewReader([]byte("data-"+key)), objops.PutOptions{}, putID); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	// Deny allowed/denied-policy.txt via bucket policy.
+	policy := auth.BucketPolicy{
+		Version: "1",
+		Statements: []auth.PolicyStatement{{
+			Effect:   "deny",
+			Actions:  []string{meta.ActionObjectDelete},
+			Prefixes: []string{"allowed/denied-policy.txt"},
+			Subjects: []string{"*"},
+		}},
+	}
+	raw, _ := json.Marshal(policy)
+	if err := db.UpdateBucketPolicy(bkt.Name, raw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Token scoped to prefix "allowed/".
+	scopedTok := &meta.Token{
+		TokenID:        "scoped-del",
+		AccountID:      tok.AccountID,
+		Name:           "scoped",
+		SecretHash:     "ignored",
+		AllowedActions: []string{meta.ActionObjectDelete},
+		PrefixScope:    []string{"allowed/"},
+		Status:         "active",
+	}
+	if err := db.CreateToken(scopedTok); err != nil {
+		t.Fatal(err)
+	}
+
+	delID := objops.Identity{TokenID: scopedTok.TokenID, AccountID: scopedTok.AccountID}
+	if _, err := svc.DeleteObjectsBatch(ctx, scopedTok, "no-such-bucket", []string{"allowed/1.txt"}, delID); !errors.Is(err, objops.ErrBucketNotFound) {
+		t.Fatalf("missing bucket: want ErrBucketNotFound, got %v", err)
+	}
+
+	results, err := svc.DeleteObjectsBatch(ctx, scopedTok, bkt.Name, []string{
+		"allowed/1.txt",
+		"protected/keep.txt",
+		"allowed/denied-policy.txt",
+		"allowed/missing.txt",
+		"allowed/2.txt",
+	}, delID)
+	if err != nil {
+		t.Fatalf("DeleteObjectsBatch: %v", err)
+	}
+	if len(results) != 5 {
+		t.Fatalf("results len = %d, want 5", len(results))
+	}
+	if results[0].Err != nil || results[3].Err != nil || results[4].Err != nil {
+		t.Fatalf("expected authorized/missing keys to succeed, got %+v", results)
+	}
+	if !errors.Is(results[1].Err, objops.ErrAccessDenied) {
+		t.Fatalf("protected/keep.txt: want ErrAccessDenied, got %v", results[1].Err)
+	}
+	if !errors.Is(results[2].Err, objops.ErrPolicyDenied) {
+		t.Fatalf("allowed/denied-policy.txt: want ErrPolicyDenied, got %v", results[2].Err)
+	}
+
+	// Authorized keys are gone from DB.
+	for _, gone := range []string{"allowed/1.txt", "allowed/2.txt"} {
+		if _, err := db.GetObjectMeta(bkt.ID, gone); !errors.Is(err, meta.ErrObjectNotFound) {
+			t.Fatalf("%s should have been deleted, got %v", gone, err)
+		}
+	}
+	// Denied keys remain in DB and on disk.
+	for _, kept := range []string{"protected/keep.txt", "allowed/denied-policy.txt"} {
+		obj, err := db.GetObjectMeta(bkt.ID, kept)
+		if err != nil {
+			t.Fatalf("%s should still exist: %v", kept, err)
+		}
+		f, err := svc.OpenObjectFile(obj)
+		if err != nil {
+			t.Fatalf("%s physical file missing: %v", kept, err)
+		}
+		_ = f.Close()
+	}
+	// Only 2 physical files should remain in buckets/<id>/objects.
+	if gotFiles := countFiles(t, filepath.Join(dir, "buckets", bkt.ID, "objects")); gotFiles != 2 {
+		t.Fatalf("remaining physical files = %d, want 2", gotFiles)
 	}
 }

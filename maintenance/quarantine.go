@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/ivangsm/jay/meta"
 	"github.com/ivangsm/jay/store"
@@ -29,6 +31,7 @@ type QuarantinedObject struct {
 	SizeBytes        int64  `json:"size_bytes"`
 	ExpectedChecksum string `json:"expected_checksum"`
 	LocationRef      string `json:"location_ref"`
+	QuarantineRef    string `json:"quarantine_ref,omitempty"`
 }
 
 // InspectionResult contains details from inspecting a quarantined object.
@@ -64,6 +67,7 @@ func (qm *QuarantineManager) ListQuarantined() ([]QuarantinedObject, error) {
 					SizeBytes:        obj.SizeBytes,
 					ExpectedChecksum: obj.ChecksumSHA256,
 					LocationRef:      obj.LocationRef,
+					QuarantineRef:    obj.QuarantineRef,
 				})
 			}
 			return nil
@@ -99,11 +103,16 @@ func (qm *QuarantineManager) inspectRecord(obj *meta.Object) (*InspectionResult,
 		SizeBytes:        obj.SizeBytes,
 		ExpectedChecksum: obj.ChecksumSHA256,
 		LocationRef:      obj.LocationRef,
+		QuarantineRef:    obj.QuarantineRef,
 	}
 
 	result := &InspectionResult{Object: qo}
 
-	absPath, err := qm.store.SafePath(obj.LocationRef)
+	ref := obj.QuarantineRef
+	if ref == "" {
+		ref = obj.LocationRef
+	}
+	absPath, err := qm.store.SafePath(ref)
 	if err != nil {
 		return nil, err
 	}
@@ -133,14 +142,53 @@ func (qm *QuarantineManager) inspectRecord(obj *meta.Object) (*InspectionResult,
 	return result, nil
 }
 
+// Quarantine moves an active object into quarantine: first marking metadata
+// as quarantined (stopping reads), then moving any physical file into
+// quarantine/ via QuarantineWithRef and persisting QuarantineRef.
+func (qm *QuarantineManager) Quarantine(bucketID, key string) error {
+	obj, err := qm.db.GetObjectMetaAny(bucketID, key)
+	if err != nil {
+		return err
+	}
+	if obj.State != "active" {
+		return fmt.Errorf("quarantine: object %s/%s is not active (state=%s)", bucketID, key, obj.State)
+	}
+
+	ok, err := qm.db.QuarantineObjectIfMatch(bucketID, key, obj.ObjectID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("quarantine: object %s/%s changed concurrently", bucketID, key)
+	}
+
+	if qm.store.ObjectExists(obj) {
+		qRef, err := qm.store.QuarantineWithRef(obj.LocationRef)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if qRef != "" {
+			if err := qm.db.SetQuarantineRef(bucketID, key, obj.LocationRef, qRef); err != nil {
+				return err
+			}
+		}
+	}
+
+	qm.log.Info("quarantine: quarantined object",
+		"bucket_id", bucketID,
+		"key", key,
+	)
+	return nil
+}
+
 // Revalidate checks if a quarantined object's checksum now matches and restores it if so.
 //
 // It only acts on quarantined objects: anything else is
 // meta.ErrObjectNotQuarantined, never a "restored". The bytes are hashed
 // outside any transaction — that can take as long as the file is large — and
-// the restore then happens only if the record is still the quarantined object
-// that was hashed (meta.RestoreQuarantinedObject checks both in the same
-// transaction that writes).
+// if the object was moved into quarantine/, it is moved back to LocationRef
+// before RestoreQuarantinedObject atomically clears QuarantineRef and restores
+// State="active" only if the record is still the quarantined object that was hashed.
 func (qm *QuarantineManager) Revalidate(bucketID, key string) (bool, error) {
 	obj, err := qm.db.GetObjectMetaAny(bucketID, key)
 	if err != nil {
@@ -158,6 +206,12 @@ func (qm *QuarantineManager) Revalidate(bucketID, key string) (bool, error) {
 		return false, nil
 	}
 
+	if obj.QuarantineRef != "" {
+		if err := qm.store.RestoreFromQuarantine(obj.QuarantineRef, obj.LocationRef); err != nil {
+			return false, err
+		}
+	}
+
 	if err := qm.db.RestoreQuarantinedObject(bucketID, key, obj.ObjectID); err != nil {
 		return false, err
 	}
@@ -167,6 +221,58 @@ func (qm *QuarantineManager) Revalidate(bucketID, key string) (bool, error) {
 		"key", key,
 	)
 	return true, nil
+}
+
+// Restore verifies the quarantined object (checking SHA-256 when stored on the
+// record), moves its file back from QuarantineRef to LocationRef if applicable,
+// clears QuarantineRef, and restores State="active".
+func (qm *QuarantineManager) Restore(bucketID, key string) error {
+	obj, err := qm.db.GetObjectMetaAny(bucketID, key)
+	if err != nil {
+		return err
+	}
+	if obj.State != "quarantined" {
+		return meta.ErrObjectNotQuarantined
+	}
+
+	ref := obj.QuarantineRef
+	if ref == "" {
+		ref = obj.LocationRef
+	}
+	if obj.ChecksumSHA256 != "" {
+		match, actual, err := qm.store.VerifyChecksum(ref, obj.ChecksumSHA256)
+		if err != nil {
+			return err
+		}
+		if !match {
+			return fmt.Errorf("quarantine: checksum mismatch for %s/%s: expected %s, got %s",
+				bucketID, key, obj.ChecksumSHA256, actual)
+		}
+	} else {
+		p, err := qm.store.SafePath(ref)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(p); err != nil {
+			return err
+		}
+	}
+
+	if obj.QuarantineRef != "" {
+		if err := qm.store.RestoreFromQuarantine(obj.QuarantineRef, obj.LocationRef); err != nil {
+			return err
+		}
+	}
+
+	if err := qm.db.RestoreQuarantinedObject(bucketID, key, obj.ObjectID); err != nil {
+		return err
+	}
+
+	qm.log.Info("quarantine: restored object",
+		"bucket_id", bucketID,
+		"key", key,
+	)
+	return nil
 }
 
 // Purge deletes both the file and the record of a quarantined object, and
@@ -179,7 +285,7 @@ func (qm *QuarantineManager) Revalidate(bucketID, key string) (bool, error) {
 // removed.
 func (qm *QuarantineManager) Purge(bucketID, key string) error {
 	_, err := qm.db.DeleteQuarantinedObject(bucketID, key, func(obj *meta.Object) error {
-		return qm.store.DeleteObject(obj.LocationRef)
+		return qm.removeQuarantinedFiles(obj)
 	})
 	if err != nil {
 		return err
@@ -189,6 +295,52 @@ func (qm *QuarantineManager) Purge(bucketID, key string) error {
 		"bucket_id", bucketID,
 		"key", key,
 	)
+	return nil
+}
+
+func (qm *QuarantineManager) removeQuarantinedFiles(obj *meta.Object) error {
+	if obj.QuarantineRef != "" {
+		absQ, err := qm.store.SafePath(obj.QuarantineRef)
+		if err != nil {
+			return err
+		}
+		qRoot := filepath.Join(filepath.Clean(qm.store.DataDir()), "quarantine") + string(filepath.Separator)
+		if !strings.HasPrefix(absQ, qRoot) {
+			return fmt.Errorf("quarantine: invalid quarantine ref %q", obj.QuarantineRef)
+		}
+		if err := qm.store.DeleteObject(obj.QuarantineRef); err != nil {
+			return err
+		}
+		return qm.store.DeleteObject(obj.LocationRef)
+	}
+
+	if err := qm.store.DeleteObject(obj.LocationRef); err != nil {
+		return err
+	}
+
+	if obj.LocationRef == "" {
+		return nil
+	}
+	flat := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(obj.LocationRef)), "/", "_")
+	if flat == "" || flat == "." {
+		return nil
+	}
+	qdir := filepath.Join(qm.store.DataDir(), "quarantine")
+	entries, err := os.ReadDir(qdir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	prefix := flat + "."
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			if err := qm.store.DeleteObject(filepath.Join("quarantine", entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

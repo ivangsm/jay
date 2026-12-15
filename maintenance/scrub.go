@@ -1,6 +1,8 @@
 package maintenance
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"runtime"
@@ -36,12 +38,16 @@ type ScrubCoverage struct {
 
 // Scrubber performs periodic integrity checks on stored objects.
 type Scrubber struct {
-	db       *meta.DB
-	store    *store.Store
-	log      *slog.Logger
-	interval time.Duration
-	quit     chan struct{}
-	running  atomic.Bool
+	db          *meta.DB
+	store       *store.Store
+	log         *slog.Logger
+	interval    time.Duration
+	quit        chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
+	running     atomic.Bool
+	wg          sync.WaitGroup
+	lifecycleMu sync.Mutex
 
 	// bytesLimiter throttles scrub read bandwidth to avoid starving
 	// production reads. nil = unlimited.
@@ -51,11 +57,12 @@ type Scrubber struct {
 	// Set via SetMetrics before Start; nil = no metrics recorded.
 	metrics *Metrics
 
-	mu           sync.Mutex
-	lastKey      map[string]string // bucketID -> last checked key
-	totalChecked int64
-	lastFullScan time.Time
-	maxPerRun    int
+	mu             sync.Mutex
+	lastKey        map[string]string // bucketID -> last checked key
+	wrappedBuckets map[string]bool   // bucketID -> wrapped since last full scan
+	totalChecked   int64
+	lastFullScan   time.Time
+	maxPerRun      int
 }
 
 // NewScrubber creates a new scrubber.
@@ -68,19 +75,24 @@ func NewScrubber(db *meta.DB, st *store.Store, log *slog.Logger, interval time.D
 	}
 	var limiter *rate.Limiter
 	if scrubBytesPerSec > 0 {
-		// Burst of 50 MiB gives headroom for a single large object read.
-		burst := max(scrubBytesPerSec, int64(50<<20))
+		// Burst between 1 MiB (chunkSize) and 50 MiB gives headroom for a read
+		// without permitting oversized initial bursts when throttled lower.
+		burst := min(max(scrubBytesPerSec, int64(1<<20)), int64(50<<20))
 		limiter = rate.NewLimiter(rate.Limit(scrubBytesPerSec), int(burst))
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Scrubber{
-		db:           db,
-		store:        st,
-		log:          log,
-		interval:     interval,
-		bytesLimiter: limiter,
-		quit:         make(chan struct{}),
-		lastKey:      make(map[string]string),
-		maxPerRun:    maxPerRun,
+		db:             db,
+		store:          st,
+		log:            log,
+		interval:       interval,
+		bytesLimiter:   limiter,
+		quit:           make(chan struct{}),
+		ctx:            ctx,
+		cancel:         cancel,
+		lastKey:        make(map[string]string),
+		wrappedBuckets: make(map[string]bool),
+		maxPerRun:      maxPerRun,
 	}
 }
 
@@ -110,17 +122,30 @@ func (s *Scrubber) recordQuarantine() {
 
 // Start begins the periodic scrub loop in the background.
 func (s *Scrubber) Start() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	if !s.running.CompareAndSwap(false, true) {
 		return
 	}
-	go s.loop()
+	s.mu.Lock()
+	if s.ctx == nil || s.ctx.Err() != nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+		s.quit = make(chan struct{})
+	}
+	s.mu.Unlock()
+	s.wg.Go(s.loop)
 }
 
 // Stop signals the scrubber to stop and waits for it.
 func (s *Scrubber) Stop() {
-	if s.running.CompareAndSwap(true, false) {
-		close(s.quit)
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if !s.running.CompareAndSwap(true, false) {
+		return
 	}
+	s.cancel()
+	close(s.quit)
+	s.wg.Wait()
 }
 
 func (s *Scrubber) loop() {
@@ -128,9 +153,13 @@ func (s *Scrubber) loop() {
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
 
+	s.mu.Lock()
+	quit := s.quit
+	s.mu.Unlock()
+
 	for {
 		select {
-		case <-s.quit:
+		case <-quit:
 			return
 		case <-timer.C:
 			result := s.RunIncremental(s.maxPerRun)
@@ -155,6 +184,7 @@ type bucketScrubResult struct {
 	lastVisited string
 	wrapped     bool
 	iterErr     bool
+	canceled    bool
 }
 
 // quarantineAction is an object the scrub decided to pull out of service, and
@@ -162,6 +192,7 @@ type bucketScrubResult struct {
 // no file left to quarantine.
 type quarantineAction struct {
 	key         string
+	objectID    string
 	locationRef string
 	isMismatch  bool
 }
@@ -189,6 +220,7 @@ func (s *Scrubber) RunIncremental(maxPerRun int) ScrubResult {
 	// Snapshot the resume cursors once under a single lock, so dispatching the
 	// goroutines below does not serialise on s.mu.
 	s.mu.Lock()
+	quit := s.quit
 	startKeys := make(map[string]string, len(s.lastKey))
 	maps.Copy(startKeys, s.lastKey)
 	s.mu.Unlock()
@@ -200,7 +232,7 @@ func (s *Scrubber) RunIncremental(maxPerRun int) ScrubResult {
 dispatch:
 	for i, bucket := range buckets {
 		select {
-		case <-s.quit:
+		case <-quit:
 			break dispatch
 		default:
 		}
@@ -215,7 +247,7 @@ dispatch:
 	}
 	wg.Wait()
 
-	return s.foldResults(results, len(buckets))
+	return s.foldResults(results, buckets)
 }
 
 // scrubBucket scrubs one bucket's next window of objects.
@@ -236,7 +268,8 @@ func (s *Scrubber) scrubBucket(b meta.Bucket, start string, maxPerRun int) bucke
 		return nil
 	})
 
-	toQuarantine, toMigrate := s.verifyCandidates(b, candidates, &br.partial)
+	toQuarantine, toMigrate, canceled := s.verifyCandidates(b, candidates, &br.partial)
+	br.canceled = canceled
 
 	// Both of these run OUTSIDE the View transaction: they take write
 	// transactions, and overlapping them with the read would deadlock.
@@ -250,7 +283,9 @@ func (s *Scrubber) scrubBucket(b meta.Bucket, start string, maxPerRun int) bucke
 
 	br.lastVisited = lastVisited
 	// An empty cursor means the bucket ran out of objects: it wrapped around.
-	br.wrapped = lastVisited == ""
+	if !br.canceled {
+		br.wrapped = lastVisited == ""
+	}
 	return br
 }
 
@@ -263,7 +298,14 @@ func (s *Scrubber) scrubBucket(b meta.Bucket, start string, maxPerRun int) bucke
 // strength of stale evidence.
 func (s *Scrubber) verifyCandidates(
 	b meta.Bucket, candidates []meta.Object, partial *ScrubResult,
-) (toQuarantine []quarantineAction, toMigrate []string) {
+) (toQuarantine []quarantineAction, toMigrate []string, canceled bool) {
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	stillCurrent := func(obj *meta.Object) bool {
 		cur, err := s.db.GetObjectMetaAny(b.ID, obj.Key)
 		if err != nil {
@@ -273,6 +315,10 @@ func (s *Scrubber) verifyCandidates(
 	}
 
 	for i := range candidates {
+		if ctx.Err() != nil {
+			return toQuarantine, toMigrate, true
+		}
+
 		obj := &candidates[i]
 		partial.Checked++
 
@@ -283,13 +329,20 @@ func (s *Scrubber) verifyCandidates(
 				continue
 			}
 			s.log.Warn("scrub: missing file", "bucket", b.Name, "key", obj.Key, "location", obj.LocationRef)
-			toQuarantine = append(toQuarantine, quarantineAction{key: obj.Key, locationRef: obj.LocationRef})
+			toQuarantine = append(toQuarantine, quarantineAction{
+				key:         obj.Key,
+				objectID:    obj.ObjectID,
+				locationRef: obj.LocationRef,
+			})
 			partial.Missing++
 			continue
 		}
 
-		match, actual, verifyErr := s.store.VerifyChecksumRateLimited(obj.LocationRef, obj.ChecksumSHA256, s.bytesLimiter)
+		match, actual, verifyErr := s.store.VerifyChecksumRateLimitedCtx(ctx, obj.LocationRef, obj.ChecksumSHA256, s.bytesLimiter)
 		if verifyErr != nil {
+			if errors.Is(verifyErr, context.Canceled) {
+				return toQuarantine, toMigrate, true
+			}
 			s.log.Error("scrub: verify checksum", "err", verifyErr, "bucket", b.Name, "key", obj.Key)
 			partial.Errors++
 			continue
@@ -306,7 +359,12 @@ func (s *Scrubber) verifyCandidates(
 				"expected", obj.ChecksumSHA256, "actual", actual, "location", obj.LocationRef,
 			)
 			s.recordChecksumFailure()
-			toQuarantine = append(toQuarantine, quarantineAction{key: obj.Key, locationRef: obj.LocationRef, isMismatch: true})
+			toQuarantine = append(toQuarantine, quarantineAction{
+				key:         obj.Key,
+				objectID:    obj.ObjectID,
+				locationRef: obj.LocationRef,
+				isMismatch:  true,
+			})
 			partial.Quarantined++
 			continue
 		}
@@ -318,7 +376,7 @@ func (s *Scrubber) verifyCandidates(
 		// binary format, so being generous here costs nothing.
 		toMigrate = append(toMigrate, obj.Key)
 	}
-	return toQuarantine, toMigrate
+	return toQuarantine, toMigrate, false
 }
 
 // applyQuarantines pulls the condemned objects out of service.
@@ -328,14 +386,25 @@ func (s *Scrubber) verifyCandidates(
 // corruption happened.
 func (s *Scrubber) applyQuarantines(b meta.Bucket, actions []quarantineAction) {
 	for _, qa := range actions {
-		if err := s.db.QuarantineObject(b.ID, qa.key); err != nil {
+		quarantined, err := s.db.QuarantineObjectIfMatch(b.ID, qa.key, qa.objectID)
+		if err != nil {
 			s.log.Error("incremental scrub: quarantine meta", "err", err, "bucket", b.Name, "key", qa.key)
-		} else {
-			s.recordQuarantine()
+			continue
 		}
+		if !quarantined {
+			s.log.Info("scrub: object changed before quarantine commit, skipping",
+				"bucket", b.Name, "key", qa.key, "object_id", qa.objectID, "location", qa.locationRef)
+			continue
+		}
+		s.recordQuarantine()
 		if qa.isMismatch {
-			if err := s.store.Quarantine(qa.locationRef); err != nil {
+			qRef, err := s.store.QuarantineWithRef(qa.locationRef)
+			if err != nil {
 				s.log.Error("incremental scrub: quarantine file", "err", err, "location", qa.locationRef)
+				continue
+			}
+			if err := s.db.SetQuarantineRef(b.ID, qa.key, qa.locationRef, qRef); err != nil {
+				s.log.Error("incremental scrub: set quarantine ref", "err", err, "bucket", b.Name, "key", qa.key, "quarantine_ref", qRef)
 			}
 		}
 	}
@@ -362,14 +431,23 @@ func (s *Scrubber) migrateHealthy(b meta.Bucket, keys []string, partial *ScrubRe
 
 // foldResults sums the per-bucket results and advances the resume cursors.
 //
-// A bucket that wrapped around has its cursor reset to the start; when EVERY
-// bucket wrapped in the same run, the full-scan timestamp is stamped — that is
-// the only moment jay can honestly claim to have verified everything it holds.
-func (s *Scrubber) foldResults(results []bucketScrubResult, bucketCount int) ScrubResult {
+// A bucket that wrapped around has its cursor reset to the start and is
+// recorded in wrappedBuckets across ticks; when every existing bucket has
+// wrapped without error or cancellation, the full-scan timestamp is stamped and
+// wrappedBuckets is reset.
+func (s *Scrubber) foldResults(results []bucketScrubResult, buckets []meta.Bucket) ScrubResult {
 	var result ScrubResult
-	allWrapped := true
+	runClean := true
+
+	activeIDs := make(map[string]struct{}, len(buckets))
+	for _, b := range buckets {
+		activeIDs[b.ID] = struct{}{}
+	}
 
 	s.mu.Lock()
+	if s.wrappedBuckets == nil {
+		s.wrappedBuckets = make(map[string]bool)
+	}
 	for _, br := range results {
 		result.Checked += br.partial.Checked
 		result.Healthy += br.partial.Healthy
@@ -382,22 +460,46 @@ func (s *Scrubber) foldResults(results []bucketScrubResult, bucketCount int) Scr
 		switch {
 		case br.iterErr:
 			result.Errors++ // the iteration failure itself
+			runClean = false
 		case br.bucketID == "":
 			// Unused slot: dispatch stopped early on shutdown.
+			runClean = false
+		case br.canceled:
+			runClean = false
 		case br.wrapped:
 			s.lastKey[br.bucketID] = ""
+			s.wrappedBuckets[br.bucketID] = true
 		default:
 			s.lastKey[br.bucketID] = br.lastVisited
-			allWrapped = false
+		}
+	}
+
+	for id := range s.lastKey {
+		if _, ok := activeIDs[id]; !ok {
+			delete(s.lastKey, id)
+		}
+	}
+	for id := range s.wrappedBuckets {
+		if _, ok := activeIDs[id]; !ok {
+			delete(s.wrappedBuckets, id)
+		}
+	}
+
+	if len(buckets) > 0 && runClean {
+		allWrapped := true
+		for _, b := range buckets {
+			if !s.wrappedBuckets[b.ID] {
+				allWrapped = false
+				break
+			}
+		}
+		if allWrapped {
+			s.lastFullScan = time.Now().UTC()
+			clear(s.wrappedBuckets)
 		}
 	}
 	s.mu.Unlock()
 
-	if allWrapped && bucketCount > 0 {
-		s.mu.Lock()
-		s.lastFullScan = time.Now().UTC()
-		s.mu.Unlock()
-	}
 	return result
 }
 

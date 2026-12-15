@@ -55,14 +55,21 @@ type CopyOptions struct {
 	// the store always produces.
 	Digester *ChecksumVerifier
 
-	// BeforeCommit runs after the bytes are on disk and before the metadata
-	// is committed, with the SHA-256 the store computed. Returning an error
-	// refuses the copy: the freshly written file is removed and nothing is
-	// committed, so a refusal never has to undo a bbolt write or resurrect
-	// the previous version the overwrite would have replaced. The S3 handler
-	// uses it to demand the digest the client asked for exists before it
-	// promises one in the response.
+	// BeforeCommit runs after the bytes are on disk and before the store
+	// renames the temp file into place, with the SHA-256 the store computed.
+	// Returning an error refuses the copy: the temp file is removed and
+	// nothing is written under buckets/ or committed to metadata, so a refusal
+	// never has to undo a bbolt write or resurrect the previous version the
+	// overwrite would have replaced. The S3 handler uses it to demand the
+	// digest the client asked for exists before it promises one in the response.
 	BeforeCommit func(sha256Hex string) error
+
+	// ReplaceMetadata, when true, replaces the destination's ContentType and
+	// MetadataHeaders with ContentType (defaulting to "application/octet-stream"
+	// if empty) and sanitized UserMetadata, matching x-amz-metadata-directive: REPLACE.
+	ReplaceMetadata bool
+	ContentType     string
+	UserMetadata    map[string]string
 }
 
 // CopyObject writes a new object at dst from the bytes of src, without the
@@ -78,12 +85,17 @@ type CopyOptions struct {
 // identity.Action is ignored: the two sides need two different actions, and
 // this function sets them itself.
 func (s *Service) CopyObject(
-	_ context.Context,
+	ctx context.Context,
 	token *meta.Token,
 	srcBucket, srcKey, dstBucket, dstKey string,
 	opts CopyOptions,
 	identity Identity,
 ) (*meta.Object, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	srcBkt, srcObj, err := s.lookupBucketAndObject(srcBucket, srcKey, nil)
 	if err != nil {
 		return nil, &CopyError{Side: CopySource, Err: err}
@@ -119,19 +131,46 @@ func (s *Service) CopyObject(
 	defer func() { _ = srcFile.Close() }()
 
 	objectID := uuid.New().String()
+	var copySrc io.Reader = srcFile
+	if ctx != nil {
+		copySrc = &ctxReader{ctx: ctx, r: srcFile}
+	}
+	verify := func(sha256Hex string, _ int64) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if opts.BeforeCommit != nil {
+			if err := opts.BeforeCommit(sha256Hex); err != nil {
+				return err
+			}
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	// Digester.Wrap is a no-op on nil and otherwise hashes in the SAME pass
 	// that writes the bytes: nothing is buffered and nothing is read twice.
-	checksum, size, locationRef, err := s.store.WriteObject(dstBkt.ID, objectID, opts.Digester.Wrap(srcFile))
+	// WriteObjectVerified runs verify (and opts.BeforeCommit) between fsync and
+	// atomic rename, so a refusal leaves no file under buckets/.
+	checksum, size, locationRef, err := s.store.WriteObjectVerified(dstBkt.ID, objectID, opts.Digester.Wrap(copySrc), verify)
 	if err != nil {
 		s.log.Error("objops: copy write destination", "err", err, "bucket", dstBucket, "key", dstKey)
 		return nil, err
 	}
 
-	if opts.BeforeCommit != nil {
-		if err := opts.BeforeCommit(checksum); err != nil {
-			s.store.Cleanup(locationRef)
-			return nil, err
+	contentType := srcObj.ContentType
+	metadataHeaders := srcObj.MetadataHeaders
+	if opts.ReplaceMetadata {
+		contentType = opts.ContentType
+		if contentType == "" {
+			contentType = "application/octet-stream"
 		}
+		metadataHeaders = sanitizeUserMetadata(opts.UserMetadata)
 	}
 
 	obj := &meta.Object{
@@ -140,12 +179,12 @@ func (s *Service) CopyObject(
 		ObjectID:        objectID,
 		State:           "active",
 		SizeBytes:       size,
-		ContentType:     srcObj.ContentType,
+		ContentType:     contentType,
 		ETag:            srcObj.ETag,
 		ChecksumSHA256:  checksum,
 		LocationRef:     locationRef,
 		CreatedAt:       time.Now().UTC(),
-		MetadataHeaders: srcObj.MetadataHeaders,
+		MetadataHeaders: metadataHeaders,
 	}
 
 	prev, err := s.db.PutObjectMeta(obj)

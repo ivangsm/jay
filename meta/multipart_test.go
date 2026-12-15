@@ -1,11 +1,16 @@
 package meta
 
 import (
+	"bytes"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/ivangsm/jay/internal/jsonx"
+	bolt "go.etcd.io/bbolt"
 )
 
 func openMultipartTestDB(t *testing.T) *DB {
@@ -513,28 +518,40 @@ func TestCleanupExpiredUploads_RemovesExpiredInitiated(t *testing.T) {
 
 func TestCleanupExpiredUploads_RemovesCompletedAndAborted(t *testing.T) {
 	db := openMultipartTestDB(t)
+	oldTime := time.Now().Add(-2 * time.Hour)
 	completed := &MultipartUpload{
 		UploadID:  uuid.New().String(),
 		BucketID:  uuid.New().String(),
 		ObjectKey: "done",
-		CreatedAt: time.Now().Add(-2 * time.Hour),
-		State:     "initiated",
+		CreatedAt: oldTime,
+		UpdatedAt: oldTime,
+		State:     "completed",
+		Parts:     []MultipartPart{{PartNumber: 1, Size: 1, ETag: "e"}},
+	}
+	aborted := &MultipartUpload{
+		UploadID:  uuid.New().String(),
+		BucketID:  uuid.New().String(),
+		ObjectKey: "aborted",
+		CreatedAt: oldTime,
+		UpdatedAt: oldTime,
+		State:     "aborted",
 	}
 	if err := db.CreateMultipartUpload(completed); err != nil {
-		t.Fatalf("create: %v", err)
+		t.Fatalf("create completed: %v", err)
 	}
-	_ = db.AddMultipartPart(completed.UploadID, MultipartPart{PartNumber: 1, Size: 1, ETag: "e"})
-	if _, err := db.CompleteMultipartUpload(completed.UploadID, []int{1}); err != nil {
-		t.Fatalf("complete: %v", err)
+	if err := db.CreateMultipartUpload(aborted); err != nil {
+		t.Fatalf("create aborted: %v", err)
 	}
 
 	_, err := db.CleanupExpiredUploads(time.Hour)
 	if err != nil {
 		t.Fatalf("CleanupExpiredUploads: %v", err)
 	}
-	_, err = db.GetMultipartUpload(completed.UploadID)
-	if !errors.Is(err, ErrUploadNotFound) {
+	if _, err := db.GetMultipartUpload(completed.UploadID); !errors.Is(err, ErrUploadNotFound) {
 		t.Fatalf("completed old upload should be cleaned up, got %v", err)
+	}
+	if _, err := db.GetMultipartUpload(aborted.UploadID); !errors.Is(err, ErrUploadNotFound) {
+		t.Fatalf("aborted old upload should be cleaned up, got %v", err)
 	}
 }
 
@@ -580,5 +597,341 @@ func TestAbortMultipartUpload_RejectsAlreadyAborted(t *testing.T) {
 	}
 	if _, err := db.AbortMultipartUpload(upload.UploadID); !errors.Is(err, ErrUploadNotActive) {
 		t.Fatalf("second abort: want ErrUploadNotActive, got %v", err)
+	}
+}
+
+func TestAddMultipartPartReplacing_ReturnsReplacedTokenAndUpdatesUpdatedAt(t *testing.T) {
+	db := openMultipartTestDB(t)
+	oldTime := time.Now().Add(-2 * time.Hour).UTC()
+	upload := &MultipartUpload{
+		UploadID:  uuid.New().String(),
+		BucketID:  uuid.New().String(),
+		ObjectKey: "k",
+		CreatedAt: oldTime,
+		UpdatedAt: oldTime,
+	}
+	if err := db.CreateMultipartUpload(upload); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	prevTok, replaced, err := db.AddMultipartPartReplacing(upload.UploadID, MultipartPart{
+		PartNumber: 1, Size: 10, ETag: "e1", Token: "tok-1", LocationRef: "multipart/u/part-00001-tok-1",
+	})
+	if err != nil {
+		t.Fatalf("first add: %v", err)
+	}
+	if replaced || prevTok != "" {
+		t.Fatalf("first add: replaced=%v prevTok=%q, want false and empty", replaced, prevTok)
+	}
+
+	prevTok, replaced, err = db.AddMultipartPartReplacing(upload.UploadID, MultipartPart{
+		PartNumber: 1, Size: 20, ETag: "e2", Token: "tok-2", LocationRef: "multipart/u/part-00001-tok-2",
+	})
+	if err != nil {
+		t.Fatalf("replace add: %v", err)
+	}
+	if !replaced || prevTok != "tok-1" {
+		t.Fatalf("replace add: replaced=%v prevTok=%q, want true and tok-1", replaced, prevTok)
+	}
+
+	got, err := db.GetMultipartUpload(upload.UploadID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !got.UpdatedAt.After(oldTime) {
+		t.Fatalf("UpdatedAt should advance after AddMultipartPartReplacing: %v <= %v", got.UpdatedAt, oldTime)
+	}
+	if len(got.Parts) != 1 || got.Parts[0].Token != "tok-2" {
+		t.Fatalf("unexpected parts: %+v", got.Parts)
+	}
+}
+
+func TestBeginAndAbortCompletingMultipartUpload(t *testing.T) {
+	db := openMultipartTestDB(t)
+	upload := &MultipartUpload{
+		UploadID:  uuid.New().String(),
+		BucketID:  uuid.New().String(),
+		ObjectKey: "k",
+	}
+	if err := db.CreateMultipartUpload(upload); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_ = db.AddMultipartPart(upload.UploadID, MultipartPart{PartNumber: 2, Size: 20, ETag: "e2"})
+	_ = db.AddMultipartPart(upload.UploadID, MultipartPart{PartNumber: 1, Size: 10, ETag: "e1"})
+
+	got, parts, err := db.BeginCompleteMultipartUpload(upload.UploadID)
+	if err != nil {
+		t.Fatalf("BeginCompleteMultipartUpload: %v", err)
+	}
+	if got.State != "completing" {
+		t.Fatalf("state = %q, want completing", got.State)
+	}
+	if len(parts) != 2 || parts[0].PartNumber != 1 || parts[1].PartNumber != 2 {
+		t.Fatalf("unexpected sorted parts: %+v", parts)
+	}
+
+	// Second concurrent BeginCompleteMultipartUpload must fail with ErrUploadNotActive.
+	if _, _, err := db.BeginCompleteMultipartUpload(upload.UploadID); !errors.Is(err, ErrUploadNotActive) {
+		t.Fatalf("concurrent BeginComplete: want ErrUploadNotActive, got %v", err)
+	}
+	// Adding a part while completing must also fail.
+	if err := db.AddMultipartPart(upload.UploadID, MultipartPart{PartNumber: 3, Size: 30, ETag: "e3"}); !errors.Is(err, ErrUploadNotActive) {
+		t.Fatalf("AddMultipartPart while completing: want ErrUploadNotActive, got %v", err)
+	}
+
+	// AbortCompletingMultipartUpload reverts back to initiated.
+	if err := db.AbortCompletingMultipartUpload(upload.UploadID); err != nil {
+		t.Fatalf("AbortCompletingMultipartUpload: %v", err)
+	}
+	if err := db.AbortCompletingMultipartUpload(upload.UploadID); !errors.Is(err, ErrUploadNotActive) {
+		t.Fatalf("AbortCompleting on initiated: want ErrUploadNotActive, got %v", err)
+	}
+
+	// Retry BeginCompleteMultipartUpload and mark completed.
+	if _, _, err := db.BeginCompleteMultipartUpload(upload.UploadID); err != nil {
+		t.Fatalf("retry BeginCompleteMultipartUpload: %v", err)
+	}
+	if err := db.MarkMultipartUploadCompleted(upload.UploadID); err != nil {
+		t.Fatalf("MarkMultipartUploadCompleted from completing: %v", err)
+	}
+}
+
+func TestCleanupExpiredUploads_UsesUpdatedAtForActiveUploads(t *testing.T) {
+	db := openMultipartTestDB(t)
+	oldTime := time.Now().Add(-2 * time.Hour).UTC()
+	active := &MultipartUpload{
+		UploadID:  uuid.New().String(),
+		BucketID:  uuid.New().String(),
+		ObjectKey: "long-running",
+		CreatedAt: oldTime,
+		UpdatedAt: oldTime,
+		State:     "initiated",
+	}
+	if err := db.CreateMultipartUpload(active); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// Adding a part refreshes UpdatedAt to now, keeping the upload alive past CreatedAt + maxAge.
+	if err := db.AddMultipartPart(active.UploadID, MultipartPart{PartNumber: 1, Size: 100, ETag: "e"}); err != nil {
+		t.Fatalf("add part: %v", err)
+	}
+
+	expired, err := db.CleanupExpiredUploads(time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupExpiredUploads: %v", err)
+	}
+	if len(expired) != 0 {
+		t.Fatalf("active upload with recent UpdatedAt should not expire, got %d", len(expired))
+	}
+	if _, err := db.GetMultipartUpload(active.UploadID); err != nil {
+		t.Fatalf("active upload should remain: %v", err)
+	}
+}
+
+func TestMultipartParts_O1SubkeyStorageAndLegacyMigration(t *testing.T) {
+	db := openMultipartTestDB(t)
+	uploadID := uuid.New().String()
+	bucketID := uuid.New().String()
+
+	// Seed a legacy upload record with inline parts directly in bucketMultipart.
+	legacyUpload := &MultipartUpload{
+		UploadID:  uploadID,
+		BucketID:  bucketID,
+		ObjectKey: "legacy.bin",
+		State:     "initiated",
+		CreatedAt: time.Now().Add(-time.Minute).UTC(),
+		UpdatedAt: time.Now().Add(-time.Minute).UTC(),
+		Parts: []MultipartPart{
+			{PartNumber: 1, Size: 100, ETag: "e1", Token: "tok-1"},
+			{PartNumber: 2, Size: 200, ETag: "e2", Token: "tok-2"},
+		},
+	}
+	if err := db.CreateMultipartUpload(legacyUpload); err != nil {
+		t.Fatalf("CreateMultipartUpload: %v", err)
+	}
+
+	// Read paths must return the legacy inline parts seamlessly.
+	got, err := db.GetMultipartUpload(uploadID)
+	if err != nil || len(got.Parts) != 2 {
+		t.Fatalf("GetMultipartUpload legacy: got=%+v err=%v", got, err)
+	}
+	listed, err := db.ListMultipartUploads(bucketID)
+	if err != nil || len(listed) != 1 || len(listed[0].Parts) != 2 {
+		t.Fatalf("ListMultipartUploads legacy: listed=%+v err=%v", listed, err)
+	}
+
+	// Adding/replacing a part migrates legacy inline parts into multipart_parts
+	// and strips inline Parts from the upload record in bucketMultipart.
+	replacedTok, replaced, err := db.AddMultipartPartReplacing(uploadID, MultipartPart{
+		PartNumber: 2, Size: 250, ETag: "e2-new", Token: "tok-2-new",
+	})
+	if err != nil {
+		t.Fatalf("AddMultipartPartReplacing: %v", err)
+	}
+	if !replaced || replacedTok != "tok-2" {
+		t.Fatalf("replaced=%v replacedTok=%q, want true and tok-2", replaced, replacedTok)
+	}
+
+	// Add a brand-new part 3.
+	if err := db.AddMultipartPart(uploadID, MultipartPart{
+		PartNumber: 3, Size: 300, ETag: "e3", Token: "tok-3",
+	}); err != nil {
+		t.Fatalf("AddMultipartPart 3: %v", err)
+	}
+
+	// Inspect raw bbolt buckets: bucketMultipart record must have no inline Parts,
+	// while bucketMultipartParts must hold 3 sub-keys.
+	var partKeyCount int
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		raw := tx.Bucket(bucketMultipart).Get([]byte(uploadID))
+		if raw == nil {
+			t.Fatal("missing upload record")
+		}
+		var stored MultipartUpload
+		if err := jsonv2.Unmarshal(raw, &stored, jsonx.Wire); err != nil {
+			return err
+		}
+		if len(stored.Parts) != 0 {
+			t.Fatalf("expected inline Parts cleared on disk, got %d", len(stored.Parts))
+		}
+		partsBk := tx.Bucket(bucketMultipartParts)
+		if partsBk == nil {
+			t.Fatal("multipart_parts bucket missing")
+		}
+		prefix := []byte(uploadID + "/")
+		c := partsBk.Cursor()
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			partKeyCount++
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("inspect bbolt: %v", err)
+	}
+	if partKeyCount != 3 {
+		t.Fatalf("part keys in multipart_parts = %d, want 3", partKeyCount)
+	}
+
+	// CompleteMultipartUpload and BeginCompleteMultipartUpload reconstruct parts.
+	comp, err := db.CompleteMultipartUpload(uploadID, []int{1, 3})
+	if err != nil {
+		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+	if len(comp.Parts) != 2 || comp.Parts[0].PartNumber != 1 || comp.Parts[1].PartNumber != 3 {
+		t.Fatalf("unexpected CompleteMultipartUpload parts: %+v", comp.Parts)
+	}
+
+	begun, parts, err := db.BeginCompleteMultipartUpload(uploadID)
+	if err != nil {
+		t.Fatalf("BeginCompleteMultipartUpload: %v", err)
+	}
+	if begun.State != "completing" || len(parts) != 3 || parts[1].Token != "tok-2-new" {
+		t.Fatalf("BeginCompleteMultipartUpload: state=%q parts=%+v", begun.State, parts)
+	}
+
+	// DeleteMultipartUpload deletes both the upload record and all sub-keys.
+	if err := db.DeleteMultipartUpload(uploadID); err != nil {
+		t.Fatalf("DeleteMultipartUpload: %v", err)
+	}
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		partsBk := tx.Bucket(bucketMultipartParts)
+		prefix := []byte(uploadID + "/")
+		if k, _ := partsBk.Cursor().Seek(prefix); k != nil && bytes.HasPrefix(k, prefix) {
+			t.Fatalf("leftover part key after DeleteMultipartUpload: %s", k)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify delete parts: %v", err)
+	}
+}
+
+func TestCleanupExpiredUploads_ReadOnlyFastPathAndCleansParts(t *testing.T) {
+	db := openMultipartTestDB(t)
+	recent := &MultipartUpload{
+		UploadID:  uuid.New().String(),
+		BucketID:  uuid.New().String(),
+		ObjectKey: "recent",
+		State:     "initiated",
+	}
+	if err := db.CreateMultipartUpload(recent); err != nil {
+		t.Fatalf("create recent: %v", err)
+	}
+	if err := db.AddMultipartPart(recent.UploadID, MultipartPart{PartNumber: 1, Size: 10, ETag: "e1"}); err != nil {
+		t.Fatalf("add part: %v", err)
+	}
+
+	// With no expired uploads, CleanupExpiredUploads must not open a write tx.
+	var writeTxBefore, writeTxAfter int
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		writeTxBefore = tx.ID()
+		return nil
+	}); err != nil {
+		t.Fatalf("read writeTxBefore: %v", err)
+	}
+	readTxBefore := db.bolt.Stats().TxN
+	expired, err := db.CleanupExpiredUploads(time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupExpiredUploads no-op: %v", err)
+	}
+	if len(expired) != 0 {
+		t.Fatalf("expected 0 expired, got %d", len(expired))
+	}
+	readTxAfter := db.bolt.Stats().TxN
+	if readTxAfter-readTxBefore != 1 {
+		t.Fatalf("expected 1 read transaction on fast-path: before=%d after=%d", readTxBefore, readTxAfter)
+	}
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		writeTxAfter = tx.ID()
+		return nil
+	}); err != nil {
+		t.Fatalf("read writeTxAfter: %v", err)
+	}
+	if writeTxAfter != writeTxBefore {
+		t.Fatalf("expected zero write transactions on fast-path: before=%d after=%d", writeTxBefore, writeTxAfter)
+	}
+
+	// Create an expired upload with parts and verify both record and parts are removed.
+	oldTime := time.Now().Add(-2 * time.Hour).UTC()
+	oldUpload := &MultipartUpload{
+		UploadID:  uuid.New().String(),
+		BucketID:  uuid.New().String(),
+		ObjectKey: "expired",
+		CreatedAt: oldTime,
+		UpdatedAt: oldTime,
+		State:     "initiated",
+	}
+	if err := db.CreateMultipartUpload(oldUpload); err != nil {
+		t.Fatalf("create old: %v", err)
+	}
+	if err := db.AddMultipartPart(oldUpload.UploadID, MultipartPart{PartNumber: 1, Size: 10, ETag: "e1"}); err != nil {
+		t.Fatalf("add old part: %v", err)
+	}
+	// Backdate UpdatedAt so AddMultipartPart's UpdatedAt refresh doesn't keep it alive.
+	if err := db.updateRecord(bucketMultipart, oldUpload.UploadID, ErrUploadNotFound, func(u *MultipartUpload) error {
+		u.UpdatedAt = oldTime
+		return nil
+	}); err != nil {
+		t.Fatalf("backdate UpdatedAt: %v", err)
+	}
+
+	expired, err = db.CleanupExpiredUploads(time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupExpiredUploads expired: %v", err)
+	}
+	if len(expired) != 1 || expired[0].UploadID != oldUpload.UploadID || len(expired[0].Parts) != 1 {
+		t.Fatalf("unexpected expired slice: %+v", expired)
+	}
+
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		partsBk := tx.Bucket(bucketMultipartParts)
+		oldPrefix := []byte(oldUpload.UploadID + "/")
+		if k, _ := partsBk.Cursor().Seek(oldPrefix); k != nil && bytes.HasPrefix(k, oldPrefix) {
+			t.Fatalf("expired part key survived cleanup: %s", k)
+		}
+		recentPrefix := []byte(recent.UploadID + "/")
+		if k, _ := partsBk.Cursor().Seek(recentPrefix); k == nil || !bytes.HasPrefix(k, recentPrefix) {
+			t.Fatalf("recent part key was unexpectedly deleted")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify parts after cleanup: %v", err)
 	}
 }

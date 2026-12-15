@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"testing"
 	"uuid"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func openObjectsTestDB(t *testing.T) *DB {
@@ -507,4 +509,303 @@ func TestListObjects_NoDelimiterPagination_Unchanged(t *testing.T) {
 		t.Fatalf("want no common prefixes, got %v", prefixes)
 	}
 	assertNoDuplicates(t, "objects", objects, keys)
+}
+
+func TestQuarantineObjectIfMatch(t *testing.T) {
+	db := openObjectsTestDB(t)
+	bkt := &Bucket{ID: uuid.New().String(), Name: "qmatch", Visibility: "private", Status: "active"}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	origID := uuid.New().String()
+	obj := &Object{
+		BucketID:  bkt.ID,
+		Key:       "k1",
+		ObjectID:  origID,
+		SizeBytes: 100,
+		State:     "active",
+	}
+	if _, err := db.PutObjectMeta(obj); err != nil {
+		t.Fatalf("PutObjectMeta: %v", err)
+	}
+
+	// Missing bucket / missing key -> (false, nil).
+	ok, err := db.QuarantineObjectIfMatch("no-such-bucket", "k1", origID)
+	if err != nil || ok {
+		t.Fatalf("missing bucket: want (false, nil), got (%v, %v)", ok, err)
+	}
+	ok, err = db.QuarantineObjectIfMatch(bkt.ID, "missing-key", origID)
+	if err != nil || ok {
+		t.Fatalf("missing key: want (false, nil), got (%v, %v)", ok, err)
+	}
+
+	// Mismatched ObjectID -> (false, nil), object and stats stay intact.
+	ok, err = db.QuarantineObjectIfMatch(bkt.ID, "k1", uuid.New().String())
+	if err != nil || ok {
+		t.Fatalf("mismatch ObjectID: want (false, nil), got (%v, %v)", ok, err)
+	}
+	count, totalSize, err := db.BucketStats(bkt.ID)
+	if err != nil || count != 1 || totalSize != 100 {
+		t.Fatalf("stats after mismatch: count=%d totalSize=%d err=%v", count, totalSize, err)
+	}
+
+	// Matching ObjectID -> (true, nil), quarantined and stats decremented.
+	ok, err = db.QuarantineObjectIfMatch(bkt.ID, "k1", origID)
+	if err != nil || !ok {
+		t.Fatalf("match ObjectID: want (true, nil), got (%v, %v)", ok, err)
+	}
+	got, err := db.GetObjectMetaAny(bkt.ID, "k1")
+	if err != nil {
+		t.Fatalf("GetObjectMetaAny: %v", err)
+	}
+	if got.State != "quarantined" {
+		t.Fatalf("want state=quarantined, got %q", got.State)
+	}
+	count, totalSize, err = db.BucketStats(bkt.ID)
+	if err != nil || count != 0 || totalSize != 0 {
+		t.Fatalf("stats after quarantine: want (0, 0), got (%d, %d), err=%v", count, totalSize, err)
+	}
+
+	// Already quarantined -> (false, nil).
+	ok, err = db.QuarantineObjectIfMatch(bkt.ID, "k1", origID)
+	if err != nil || ok {
+		t.Fatalf("already quarantined: want (false, nil), got (%v, %v)", ok, err)
+	}
+
+	// Overwrite with new ObjectID; stale ObjectID must return (false, nil) and leave new object & stats intact.
+	newID := uuid.New().String()
+	newObj := &Object{
+		BucketID:  bkt.ID,
+		Key:       "k2",
+		ObjectID:  newID,
+		SizeBytes: 250,
+		State:     "active",
+	}
+	if _, err := db.PutObjectMeta(newObj); err != nil {
+		t.Fatalf("PutObjectMeta k2: %v", err)
+	}
+	newerID := uuid.New().String()
+	if _, err := db.PutObjectMeta(&Object{
+		BucketID:  bkt.ID,
+		Key:       "k2",
+		ObjectID:  newerID,
+		SizeBytes: 300,
+		State:     "active",
+	}); err != nil {
+		t.Fatalf("overwrite k2: %v", err)
+	}
+
+	ok, err = db.QuarantineObjectIfMatch(bkt.ID, "k2", newID)
+	if err != nil || ok {
+		t.Fatalf("stale ObjectID after overwrite: want (false, nil), got (%v, %v)", ok, err)
+	}
+	got2, err := db.GetObjectMetaAny(bkt.ID, "k2")
+	if err != nil {
+		t.Fatalf("GetObjectMetaAny k2: %v", err)
+	}
+	if got2.State != "active" || got2.ObjectID != newerID {
+		t.Fatalf("new object mutated: state=%q objectID=%q", got2.State, got2.ObjectID)
+	}
+	count, totalSize, err = db.BucketStats(bkt.ID)
+	if err != nil || count != 1 || totalSize != 300 {
+		t.Fatalf("stats after stale quarantine attempt: want (1, 300), got (%d, %d), err=%v", count, totalSize, err)
+	}
+}
+
+func TestDecodeFailureHook_ScanObjectsAndListObjects(t *testing.T) {
+	db := openObjectsTestDB(t)
+	bkt := &Bucket{ID: uuid.New().String(), Name: "corrupt-objs", Visibility: "private", Status: "active"}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+
+	putActiveObjects(t, db, bkt.ID, "good-1", "good-2")
+
+	// Inject a corrupt record into obj:<bucketID>.
+	if err := db.bolt.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(objectsBucketName(bkt.ID)).Put([]byte("bad-record"), []byte("{not-valid"))
+	}); err != nil {
+		t.Fatalf("inject corrupt record: %v", err)
+	}
+
+	var reported []string
+	db.SetDecodeFailureHook(func(bucket, key string) {
+		reported = append(reported, bucket+"/"+key)
+	})
+
+	// 1. ScanObjects reports decode failure and returns decodeFailures == 1.
+	var visited []string
+	decodeFailures, err := db.ScanObjects(bkt.ID, func(obj Object) error {
+		visited = append(visited, obj.Key)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ScanObjects: %v", err)
+	}
+	if decodeFailures != 1 {
+		t.Fatalf("ScanObjects decodeFailures = %d, want 1", decodeFailures)
+	}
+	if len(visited) != 2 {
+		t.Fatalf("ScanObjects visited %v, want 2 objects", visited)
+	}
+	wantReport := string(objectsBucketName(bkt.ID)) + "/bad-record"
+	if len(reported) != 1 || reported[0] != wantReport {
+		t.Fatalf("ScanObjects hook reported %v, want [%q]", reported, wantReport)
+	}
+
+	// 2. ListObjects also fires the decode failure hook for the corrupt record.
+	reported = nil
+	res, err := db.ListObjects(bkt.ID, "", "", "", 100)
+	if err != nil {
+		t.Fatalf("ListObjects: %v", err)
+	}
+	if len(res.Objects) != 2 {
+		t.Fatalf("ListObjects objects = %d, want 2", len(res.Objects))
+	}
+	if len(reported) != 1 || reported[0] != wantReport {
+		t.Fatalf("ListObjects hook reported %v, want [%q]", reported, wantReport)
+	}
+}
+
+func TestDeleteObjectsBatch(t *testing.T) {
+	db := openObjectsTestDB(t)
+	bkt := &Bucket{ID: uuid.New().String(), Name: "batch-del", Visibility: "private", Status: "active"}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	for _, item := range []struct {
+		key  string
+		size int64
+	}{
+		{"a.txt", 100},
+		{"b.txt", 250},
+		{"c.txt", 400},
+		{"q.txt", 900},
+	} {
+		if _, err := db.PutObjectMeta(&Object{
+			BucketID:  bkt.ID,
+			Key:       item.key,
+			ObjectID:  uuid.New().String(),
+			SizeBytes: item.size,
+			State:     "active",
+		}); err != nil {
+			t.Fatalf("PutObjectMeta %s: %v", item.key, err)
+		}
+	}
+	if err := db.QuarantineObject(bkt.ID, "q.txt"); err != nil {
+		t.Fatalf("QuarantineObject: %v", err)
+	}
+
+	var hookCalls int
+	db.SetDeletionHook(func() { hookCalls++ })
+	t.Cleanup(func() { db.SetDeletionHook(nil) })
+
+	// Empty key slice is a no-op and does not fire the deletion hook.
+	if del, err := db.DeleteObjectsBatch(bkt.ID, nil); err != nil || len(del) != 0 {
+		t.Fatalf("empty batch: del=%v err=%v", del, err)
+	}
+	if hookCalls != 0 {
+		t.Fatalf("hookCalls after empty batch = %d, want 0", hookCalls)
+	}
+
+	// Nonexistent bucket with non-empty keys returns ErrBucketNotFound.
+	if _, err := db.DeleteObjectsBatch("no-such-bucket", []string{"a.txt"}); !errors.Is(err, ErrBucketNotFound) {
+		t.Fatalf("missing bucket: got %v, want ErrBucketNotFound", err)
+	}
+
+	// Batch with active keys, duplicate key, missing key, and quarantined key.
+	var txBefore, txAfter int
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		txBefore = tx.ID()
+		return nil
+	}); err != nil {
+		t.Fatalf("read txBefore: %v", err)
+	}
+	deleted, err := db.DeleteObjectsBatch(bkt.ID, []string{"a.txt", "a.txt", "missing.txt", "q.txt", "b.txt"})
+	if err != nil {
+		t.Fatalf("DeleteObjectsBatch: %v", err)
+	}
+	if err := db.bolt.View(func(tx *bolt.Tx) error {
+		txAfter = tx.ID()
+		return nil
+	}); err != nil {
+		t.Fatalf("read txAfter: %v", err)
+	}
+	if txAfter-txBefore != 1 {
+		t.Fatalf("expected exactly 1 write transaction, got %d", txAfter-txBefore)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("deleted len = %d, want 2 (%+v)", len(deleted), deleted)
+	}
+	if hookCalls != 1 {
+		t.Fatalf("hookCalls = %d, want 1", hookCalls)
+	}
+
+	// Stats should reflect only c.txt (1 object, 400 bytes).
+	count, totalSize, err := db.BucketStats(bkt.ID)
+	if err != nil || count != 1 || totalSize != 400 {
+		t.Fatalf("BucketStats = (%d, %d, %v), want (1, 400, nil)", count, totalSize, err)
+	}
+	// Quarantined object must remain untouched.
+	if qObj, err := db.GetObjectMetaAny(bkt.ID, "q.txt"); err != nil || qObj.State != "quarantined" {
+		t.Fatalf("quarantined object unexpectedly altered: obj=%+v err=%v", qObj, err)
+	}
+
+	// Batch where nothing matched must not fire the deletion hook.
+	if del, err := db.DeleteObjectsBatch(bkt.ID, []string{"missing.txt", "q.txt"}); err != nil || len(del) != 0 {
+		t.Fatalf("no-match batch: del=%v err=%v", del, err)
+	}
+	if hookCalls != 1 {
+		t.Fatalf("hookCalls after no-match batch = %d, want 1", hookCalls)
+	}
+}
+
+func TestDeleteObjectMetaAny_UpdatesStatsOnlyWhenActive(t *testing.T) {
+	db := openObjectsTestDB(t)
+	bkt := &Bucket{ID: uuid.New().String(), Name: "any-stats", Visibility: "private", Status: "active"}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	for _, item := range []struct {
+		key  string
+		size int64
+	}{
+		{"active.bin", 120},
+		{"quar.bin", 80},
+	} {
+		if _, err := db.PutObjectMeta(&Object{
+			BucketID:  bkt.ID,
+			Key:       item.key,
+			ObjectID:  uuid.New().String(),
+			SizeBytes: item.size,
+			State:     "active",
+		}); err != nil {
+			t.Fatalf("PutObjectMeta %s: %v", item.key, err)
+		}
+	}
+	if err := db.QuarantineObject(bkt.ID, "quar.bin"); err != nil {
+		t.Fatalf("QuarantineObject: %v", err)
+	}
+	if count, size, err := db.BucketStats(bkt.ID); err != nil || count != 1 || size != 120 {
+		t.Fatalf("initial stats = (%d, %d, %v), want (1, 120, nil)", count, size, err)
+	}
+
+	// Deleting quarantined object via DeleteObjectMetaAny must not double-decrement.
+	if err := db.DeleteObjectMetaAny(bkt.ID, "quar.bin"); err != nil {
+		t.Fatalf("DeleteObjectMetaAny quar: %v", err)
+	}
+	if count, size, err := db.BucketStats(bkt.ID); err != nil || count != 1 || size != 120 {
+		t.Fatalf("after deleting quarantined: stats = (%d, %d, %v), want (1, 120, nil)", count, size, err)
+	}
+
+	// Deleting active object via DeleteObjectMetaAny decrements bucket_stats.
+	if err := db.DeleteObjectMetaAny(bkt.ID, "active.bin"); err != nil {
+		t.Fatalf("DeleteObjectMetaAny active: %v", err)
+	}
+	if count, size, err := db.BucketStats(bkt.ID); err != nil || count != 0 || size != 0 {
+		t.Fatalf("after deleting active: stats = (%d, %d, %v), want (0, 0, nil)", count, size, err)
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/ivangsm/jay/maintenance"
 	"github.com/ivangsm/jay/meta"
 	"github.com/ivangsm/jay/store"
+	bolt "go.etcd.io/bbolt"
 )
 
 func openTestEnv(t *testing.T) (*meta.DB, *store.Store, *slog.Logger) {
@@ -444,5 +445,157 @@ func TestRun_IgnoresNonActiveObjects(t *testing.T) {
 	}
 	if got.State != "quarantined" {
 		t.Errorf("want state=quarantined (unchanged), got %q", got.State)
+	}
+}
+
+// TestRun_CorruptRecordSkipsOrphanFileQuarantine verifies that when scanning
+// a bucket's metadata hits a corrupt record, recovery does NOT quarantine
+// physical files in that bucket (preventing data loss from an incomplete scan).
+func TestRun_CorruptRecordSkipsOrphanFileQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "meta", "test.db")
+	db, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	db.SetSigningSecret("test-signing-secret-at-least-32-chars!!")
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+
+	bucketID := uuid.New().String()
+	bkt := &meta.Bucket{
+		ID:         bucketID,
+		Name:       "corrupt-meta-bucket",
+		Visibility: "private",
+		Status:     "active",
+	}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	// Write a healthy object on disk with matching metadata.
+	healthyID := uuid.New().String()
+	_, size, healthyRef, err := st.WriteObject(bucketID, healthyID, strings.NewReader("healthy data"))
+	if err != nil {
+		t.Fatalf("WriteObject healthy: %v", err)
+	}
+	if _, err := db.PutObjectMeta(&meta.Object{
+		BucketID:    bucketID,
+		Key:         "healthy.bin",
+		ObjectID:    healthyID,
+		State:       "active",
+		SizeBytes:   size,
+		ContentType: "application/octet-stream",
+		LocationRef: healthyRef,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("PutObjectMeta: %v", err)
+	}
+
+	// Write an extra physical file whose metadata record will be unreadable (corrupt).
+	unlistedID := uuid.New().String()
+	_, _, unlistedRef, err := st.WriteObject(bucketID, unlistedID, strings.NewReader("protected by incomplete scan"))
+	if err != nil {
+		t.Fatalf("WriteObject unlisted: %v", err)
+	}
+
+	// Close meta.DB, inject a corrupt record directly into obj:<bucketID>, and reopen.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	rawBolt, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt open: %v", err)
+	}
+	if err := rawBolt.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("obj:"+bucketID)).Put([]byte("corrupt-key"), []byte("{corrupt-bytes"))
+	}); err != nil {
+		t.Fatalf("inject corrupt record: %v", err)
+	}
+	if err := rawBolt.Close(); err != nil {
+		t.Fatalf("close raw bolt: %v", err)
+	}
+
+	db, err = meta.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	db.SetSigningSecret("test-signing-secret-at-least-32-chars!!")
+	t.Cleanup(func() { _ = db.Close() })
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := Run(db, st, log); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Healthy file must remain at its LocationRef and NOT in quarantine/.
+	if _, err := os.Stat(filepath.Join(st.DataDir(), healthyRef)); err != nil {
+		t.Errorf("healthy file missing from %s: %v", healthyRef, err)
+	}
+	// The file corresponding to the unreadable record must also NOT have been moved to quarantine/.
+	if _, err := os.Stat(filepath.Join(st.DataDir(), unlistedRef)); err != nil {
+		t.Errorf("file under incomplete scan was unexpectedly moved from %s: %v", unlistedRef, err)
+	}
+	qEntries, err := os.ReadDir(filepath.Join(st.DataDir(), "quarantine"))
+	if err != nil {
+		t.Fatalf("read quarantine dir: %v", err)
+	}
+	if len(qEntries) != 0 {
+		t.Errorf("expected 0 files in quarantine/ when metadata scan is incomplete, got %d", len(qEntries))
+	}
+}
+
+// TestRun_QuarantinedObjectFileMovedToQuarantine verifies that a physical file
+// arriving in buckets/ for a metadata record already marked State="quarantined"
+// is moved out of buckets/ into quarantine/ by recovery.Run.
+func TestRun_QuarantinedObjectFileMovedToQuarantine(t *testing.T) {
+	db, st, log := openTestEnv(t)
+
+	bucketID := uuid.New().String()
+	bkt := &meta.Bucket{
+		ID:         bucketID,
+		Name:       "quarantined-with-file",
+		Visibility: "private",
+		Status:     "active",
+	}
+	if err := db.CreateBucket(bkt); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+
+	objectID := uuid.New().String()
+	_, size, locationRef, err := st.WriteObject(bucketID, objectID, strings.NewReader("quarantined bytes"))
+	if err != nil {
+		t.Fatalf("WriteObject: %v", err)
+	}
+	if _, err := db.PutObjectMeta(&meta.Object{
+		BucketID:    bucketID,
+		Key:         "q-with-file.bin",
+		ObjectID:    objectID,
+		State:       "quarantined",
+		SizeBytes:   size,
+		ContentType: "application/octet-stream",
+		LocationRef: locationRef,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("PutObjectMeta: %v", err)
+	}
+
+	if err := Run(db, st, log); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(st.DataDir(), locationRef)); !os.IsNotExist(err) {
+		t.Errorf("quarantined object's file should be moved out of %s, stat err=%v", locationRef, err)
+	}
+	qEntries, err := os.ReadDir(filepath.Join(st.DataDir(), "quarantine"))
+	if err != nil {
+		t.Fatalf("read quarantine dir: %v", err)
+	}
+	if len(qEntries) != 1 {
+		t.Errorf("expected 1 file in quarantine/, got %d", len(qEntries))
 	}
 }

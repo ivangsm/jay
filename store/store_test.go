@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ivangsm/jay/meta"
@@ -805,5 +807,217 @@ func TestObjectExists_InvalidRefIsMissing(t *testing.T) {
 
 	if s.ObjectExists(&meta.Object{LocationRef: "../outside.bin"}) {
 		t.Error("ObjectExists reported a file outside the data dir as present")
+	}
+}
+
+// --- VerifyChecksumRateLimitedCtx ---
+
+func TestVerifyChecksumRateLimitedCtx_Canceled(t *testing.T) {
+	s := newTestStore(t)
+	data := make([]byte, 2<<20) // 2 MiB so multiple chunks are needed
+	checksum, _, locationRef, err := s.WriteObject("bkt-ctx", "aabbccdd11223344", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("WriteObject: %v", err)
+	}
+
+	// Pre-canceled context returns context.Canceled immediately (both nil and non-nil limiter).
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := s.VerifyChecksumRateLimitedCtx(canceledCtx, locationRef, checksum, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nil limiter pre-canceled ctx: want context.Canceled, got %v", err)
+	}
+
+	// Canceled while waiting on the rate limiter during the second 1 MiB chunk.
+	// Rate: 1 byte/sec, burst: 1 MiB -> first 1 MiB consumes burst immediately,
+	// second 1 MiB must wait ~1e6 seconds unless ctx cancels it.
+	limiter := rate.NewLimiter(rate.Limit(1), 1<<20)
+	ctx, cancelWait := context.WithCancel(context.Background())
+	go func() {
+		// Cancel promptly once WaitN blocks for the second chunk.
+		cancelWait()
+	}()
+	if _, _, err := s.VerifyChecksumRateLimitedCtx(ctx, locationRef, checksum, limiter); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rate-limited canceled ctx: want context.Canceled, got %v", err)
+	}
+}
+
+// --- mkdirAllDurable via WriteObjectVerified / WritePartVerified / AssembleParts ---
+
+func TestDurableSubdirCreation_WriteObjectPartAndAssemble(t *testing.T) {
+	s := newTestStore(t)
+
+	// Concurrently register/clear fsync hook to exercise mutex protection under -race.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			s.SetFsyncErrorHook(func(error) {})
+			s.SetFsyncErrorHook(nil)
+		}
+	}()
+
+	// 1. WriteObjectVerified creates new buckets/<bkt>/objects/<ab>/<cd> tree.
+	objData := []byte("durable-object-payload")
+	objSum, objSize, objRef, err := s.WriteObjectVerified("bkt-durable", "1234567890abcdef", bytes.NewReader(objData), nil)
+	if err != nil {
+		t.Fatalf("WriteObjectVerified: %v", err)
+	}
+	if objSize != int64(len(objData)) || objSum != sha256Hex(objData) {
+		t.Fatalf("WriteObjectVerified mismatch: size=%d sum=%s", objSize, objSum)
+	}
+	if _, err := os.Stat(filepath.Join(s.DataDir(), objRef)); err != nil {
+		t.Fatalf("object file missing: %v", err)
+	}
+
+	// 2. WritePartVerified creates new multipart/<uploadID> tree.
+	part1Data := []byte("part-one-")
+	part2Data := []byte("part-two")
+	_, _, p1Ref, err := s.WritePartVerified("upload-durable-1", 1, bytes.NewReader(part1Data), nil)
+	if err != nil {
+		t.Fatalf("WritePartVerified 1: %v", err)
+	}
+	_, _, p2Ref, err := s.WritePartVerified("upload-durable-1", 2, bytes.NewReader(part2Data), nil)
+	if err != nil {
+		t.Fatalf("WritePartVerified 2: %v", err)
+	}
+
+	// 3. AssembleParts creates new buckets/<bkt2>/objects/<ef>/<01> tree.
+	assembledSum, assembledSize, assembledRef, err := s.AssembleParts("bkt-assembled", "ef0123456789abcd", []string{p1Ref, p2Ref})
+	if err != nil {
+		t.Fatalf("AssembleParts: %v", err)
+	}
+	wantCombined := append(append([]byte{}, part1Data...), part2Data...)
+	if assembledSize != int64(len(wantCombined)) || assembledSum != sha256Hex(wantCombined) {
+		t.Fatalf("AssembleParts mismatch: size=%d sum=%s", assembledSize, assembledSum)
+	}
+	got, err := os.ReadFile(filepath.Join(s.DataDir(), assembledRef))
+	if err != nil {
+		t.Fatalf("read assembled file: %v", err)
+	}
+	if !bytes.Equal(got, wantCombined) {
+		t.Fatalf("assembled bytes = %q, want %q", got, wantCombined)
+	}
+
+	wg.Wait()
+}
+
+// --- QuarantineWithRef / RestoreFromQuarantine ---
+
+func TestQuarantineWithRef_AndRestoreFromQuarantine(t *testing.T) {
+	s := newTestStore(t)
+	data := []byte("quarantine-and-restore-payload")
+	_, _, loc, err := s.WriteObject("bkt-qr", "1122334455667788", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("WriteObject: %v", err)
+	}
+
+	qRef, err := s.QuarantineWithRef(loc)
+	if err != nil {
+		t.Fatalf("QuarantineWithRef: %v", err)
+	}
+	if !strings.HasPrefix(qRef, "quarantine"+string(filepath.Separator)) && !strings.HasPrefix(qRef, "quarantine/") {
+		t.Fatalf("unexpected QuarantineRef %q", qRef)
+	}
+	if _, err := os.Stat(filepath.Join(s.DataDir(), loc)); !os.IsNotExist(err) {
+		t.Fatalf("original file should have moved from %s", loc)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.DataDir(), qRef)); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("quarantined file mismatch: %v", err)
+	}
+
+	// Remove parent directories to prove RestoreFromQuarantine recreates them durably.
+	_ = os.RemoveAll(filepath.Join(s.DataDir(), "buckets", "bkt-qr"))
+
+	if err := s.RestoreFromQuarantine(qRef, loc); err != nil {
+		t.Fatalf("RestoreFromQuarantine: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.DataDir(), qRef)); !os.IsNotExist(err) {
+		t.Fatalf("quarantine file should have been moved back, stat err=%v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.DataDir(), loc)); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("restored file mismatch: %v", err)
+	}
+}
+
+func TestRestoreFromQuarantine_ValidatesPaths(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.RestoreFromQuarantine("../escape", "buckets/b/objects/aa/bb/id"); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("traversal quarantineRef: got %v, want errInvalidLocationRef", err)
+	}
+	if err := s.RestoreFromQuarantine("buckets/b/objects/aa/bb/id", "buckets/b/objects/cc/dd/id"); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("non-quarantine src: got %v, want errInvalidLocationRef", err)
+	}
+	if err := s.RestoreFromQuarantine("quarantine/foo", "tmp/evil"); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("non-objects dst: got %v, want errInvalidLocationRef", err)
+	}
+	if err := s.RestoreFromQuarantine("quarantine/foo", "buckets/b/other/id"); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("buckets non-objects dst: got %v, want errInvalidLocationRef", err)
+	}
+}
+
+// --- PartPathVersioned / WritePartVersionedVerified ---
+
+func TestWritePartVersionedVerified_ConcurrentRetriesIsolateFiles(t *testing.T) {
+	s := newTestStore(t)
+
+	sum1, size1, ref1, err := s.WritePartVersionedVerified("up-v1", 1, "tok-a", strings.NewReader("attempt-a"), nil)
+	if err != nil {
+		t.Fatalf("WritePartVersionedVerified tok-a: %v", err)
+	}
+	sum2, size2, ref2, err := s.WritePartVersionedVerified("up-v1", 1, "tok-b", strings.NewReader("attempt-bb"), nil)
+	if err != nil {
+		t.Fatalf("WritePartVersionedVerified tok-b: %v", err)
+	}
+	if ref1 == ref2 {
+		t.Fatalf("versioned part paths must differ: %q", ref1)
+	}
+	if sum1 != sha256Hex([]byte("attempt-a")) || size1 != 9 {
+		t.Fatalf("tok-a mismatch: sum=%s size=%d", sum1, size1)
+	}
+	if sum2 != sha256Hex([]byte("attempt-bb")) || size2 != 10 {
+		t.Fatalf("tok-b mismatch: sum=%s size=%d", sum2, size2)
+	}
+
+	// Refused write does not leave a file behind.
+	sentinel := errors.New("bad checksum")
+	if _, _, _, err := s.WritePartVersionedVerified("up-v1", 1, "tok-c", strings.NewReader("bad"),
+		func(string, int64) error { return sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("want sentinel, got %v", err)
+	}
+	if badPath, _ := PartPathVersioned("up-v1", 1, "tok-c"); func() bool {
+		_, e := os.Stat(filepath.Join(s.DataDir(), badPath))
+		return e == nil
+	}() {
+		t.Fatalf("refused versioned part should not exist on disk")
+	}
+
+	// Both valid attempts exist until cleaned up, and CleanupUploadParts removes all of them.
+	if _, err := os.Stat(filepath.Join(s.DataDir(), ref1)); err != nil {
+		t.Fatalf("ref1 missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.DataDir(), ref2)); err != nil {
+		t.Fatalf("ref2 missing: %v", err)
+	}
+	if err := s.CleanupUploadParts("up-v1"); err != nil {
+		t.Fatalf("CleanupUploadParts: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.DataDir(), "multipart", "up-v1")); !os.IsNotExist(err) {
+		t.Fatalf("upload dir should be removed by CleanupUploadParts, stat err=%v", err)
+	}
+}
+
+func TestPartPathVersioned_RejectsInvalidInputs(t *testing.T) {
+	if _, err := PartPathVersioned("../up", 1, "tok"); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("traversal uploadID: got %v", err)
+	}
+	if _, err := PartPathVersioned("up", 1, "../tok"); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("traversal token: got %v", err)
+	}
+	if _, err := PartPathVersioned("up", 1, ""); !errors.Is(err, errInvalidLocationRef) {
+		t.Fatalf("empty token: got %v", err)
+	}
+	if _, err := PartPathVersioned("up", 0, "tok"); err == nil {
+		t.Fatal("partNumber 0 should fail")
 	}
 }

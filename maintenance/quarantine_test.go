@@ -4,11 +4,14 @@ package maintenance
 // paths are in maintenance_test.go.
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"uuid"
 
 	"github.com/ivangsm/jay/meta"
 )
@@ -166,5 +169,260 @@ func TestQuarantine_PurgeAllReportsEveryFailure(t *testing.T) {
 	listed, err := qm.ListQuarantined()
 	if err != nil || len(listed) != 2 {
 		t.Fatalf("after the partial purge the quarantine holds %v (%v), want the 2 stuck objects", listed, err)
+	}
+}
+
+func TestQuarantine_QuarantineInspectRestoreAndPurgeWithRef(t *testing.T) {
+	db, st := openTestDB(t)
+	qm := NewQuarantineManager(db, st, discardLogger())
+
+	content := []byte("quarantine-ref-roundtrip")
+	bucketID, key := createActiveObject(t, db, st, content, "")
+
+	if err := qm.Quarantine(bucketID, key); err != nil {
+		t.Fatalf("Quarantine: %v", err)
+	}
+
+	listed, err := qm.ListQuarantined()
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListQuarantined: %+v, %v", listed, err)
+	}
+	if listed[0].QuarantineRef == "" {
+		t.Fatal("QuarantineRef should be populated in ListQuarantined")
+	}
+
+	// Original LocationRef must be gone; file must live at QuarantineRef.
+	if _, err := os.Stat(filepath.Join(st.DataDir(), listed[0].LocationRef)); !os.IsNotExist(err) {
+		t.Fatalf("original location should be empty after Quarantine, err=%v", err)
+	}
+	qAbs, err := st.SafePath(listed[0].QuarantineRef)
+	if err != nil {
+		t.Fatalf("SafePath QuarantineRef: %v", err)
+	}
+	if _, err := os.Stat(qAbs); err != nil {
+		t.Fatalf("file missing at QuarantineRef %s: %v", listed[0].QuarantineRef, err)
+	}
+
+	insp, err := qm.Inspect(bucketID, key)
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if !insp.FileExists || !insp.ChecksumMatch || insp.Object.QuarantineRef != listed[0].QuarantineRef {
+		t.Fatalf("unexpected inspection: %+v", insp)
+	}
+
+	// Restore moves the file back to LocationRef, clears QuarantineRef, and activates metadata.
+	if err := qm.Restore(bucketID, key); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if _, err := os.Stat(qAbs); !os.IsNotExist(err) {
+		t.Fatalf("quarantine file should be gone after Restore, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(st.DataDir(), listed[0].LocationRef)); err != nil {
+		t.Fatalf("restored file missing at LocationRef: %v", err)
+	}
+	obj, err := db.GetObjectMeta(bucketID, key)
+	if err != nil {
+		t.Fatalf("GetObjectMeta after Restore: %v", err)
+	}
+	if obj.State != "active" || obj.QuarantineRef != "" {
+		t.Fatalf("after Restore: state=%q quarantine_ref=%q", obj.State, obj.QuarantineRef)
+	}
+
+	// Quarantine again, then corrupt the quarantined file and verify Restore refuses.
+	if err := qm.Quarantine(bucketID, key); err != nil {
+		t.Fatalf("second Quarantine: %v", err)
+	}
+	listed, _ = qm.ListQuarantined()
+	qAbs2, _ := st.SafePath(listed[0].QuarantineRef)
+	if err := os.WriteFile(qAbs2, []byte("corrupted"), 0o600); err != nil {
+		t.Fatalf("corrupt quarantined file: %v", err)
+	}
+	if err := qm.Restore(bucketID, key); err == nil {
+		t.Fatal("Restore must fail on checksum mismatch")
+	}
+
+	// Purge removes the file from QuarantineRef and deletes the record.
+	if err := qm.Purge(bucketID, key); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if _, err := os.Stat(qAbs2); !os.IsNotExist(err) {
+		t.Fatalf("purged quarantine file still exists: %v", err)
+	}
+	if _, err := db.GetObjectMetaAny(bucketID, key); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("purged record still exists: %v", err)
+	}
+}
+
+func TestQuarantine_PurgeFallbackFindsQuarantineDirWithoutRef(t *testing.T) {
+	db, st := openTestDB(t)
+	qm := NewQuarantineManager(db, st, discardLogger())
+
+	content := []byte("legacy-quarantine-file")
+	bucketID, key := createActiveObject(t, db, st, content, "")
+	obj, err := db.GetObjectMetaAny(bucketID, key)
+	if err != nil {
+		t.Fatalf("GetObjectMetaAny: %v", err)
+	}
+
+	// Simulate legacy quarantine: file moved via st.Quarantine (no QuarantineRef saved).
+	if err := db.QuarantineObject(bucketID, key); err != nil {
+		t.Fatalf("QuarantineObject: %v", err)
+	}
+	if err := st.Quarantine(obj.LocationRef); err != nil {
+		t.Fatalf("st.Quarantine: %v", err)
+	}
+
+	if err := qm.Purge(bucketID, key); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(st.DataDir(), "quarantine"))
+	if err != nil {
+		t.Fatalf("ReadDir quarantine: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected quarantine dir to be empty after Purge, found %d file(s)", len(entries))
+	}
+}
+
+func TestScrubber_ChecksumMismatchPersistsQuarantineRef(t *testing.T) {
+	db, st := openTestDB(t)
+	content := []byte("corrupted-on-disk")
+	wrongSum := strings.Repeat("0", 64)
+	bucketID, key := createActiveObject(t, db, st, content, wrongSum)
+
+	s := newTestScrubber(db, st)
+	res := s.RunIncremental(100)
+	if res.Quarantined != 1 {
+		t.Fatalf("Quarantined = %d, want 1", res.Quarantined)
+	}
+
+	obj, err := db.GetObjectMetaAny(bucketID, key)
+	if err != nil {
+		t.Fatalf("GetObjectMetaAny: %v", err)
+	}
+	if obj.State != "quarantined" || obj.QuarantineRef == "" {
+		t.Fatalf("expected quarantined with QuarantineRef, got state=%q ref=%q", obj.State, obj.QuarantineRef)
+	}
+	qAbs, err := st.SafePath(obj.QuarantineRef)
+	if err != nil {
+		t.Fatalf("SafePath: %v", err)
+	}
+	if got, err := os.ReadFile(qAbs); err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("quarantined file at %s mismatch: %v", obj.QuarantineRef, err)
+	}
+
+	// Purge uses QuarantineRef and removes both file and record.
+	qm := NewQuarantineManager(db, st, discardLogger())
+	if err := qm.Purge(bucketID, key); err != nil {
+		t.Fatalf("Purge: %v", err)
+	}
+	if _, err := os.Stat(qAbs); !os.IsNotExist(err) {
+		t.Fatalf("quarantined file survived Purge: %v", err)
+	}
+}
+
+func TestScrubber_MultiBucketLastFullScanAndDeletedBucketCleanup(t *testing.T) {
+	db, st := openTestDB(t)
+
+	seedBucket := func(name string, count int) *meta.Bucket {
+		b := &meta.Bucket{ID: uuid.New().String(), Name: name, Status: "active"}
+		if err := db.CreateBucket(b); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", name, err)
+		}
+		for i := range count {
+			objID := uuid.New().String()
+			data := []byte(name + "-" + string(rune('a'+i)))
+			sum, size, loc, err := st.WriteObject(b.ID, objID, bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("WriteObject: %v", err)
+			}
+			if _, err := db.PutObjectMeta(&meta.Object{
+				BucketID:       b.ID,
+				Key:            string(rune('a'+i)) + ".txt",
+				ObjectID:       objID,
+				State:          "active",
+				SizeBytes:      size,
+				ChecksumSHA256: sum,
+				LocationRef:    loc,
+			}); err != nil {
+				t.Fatalf("PutObjectMeta: %v", err)
+			}
+		}
+		return b
+	}
+
+	// Bucket A has 1 object (wraps on run 2), Bucket B has 3 objects (wraps on run 4),
+	// Bucket C has 2 objects (will be deleted after run 1).
+	bA := seedBucket("scrub-a", 1)
+	bB := seedBucket("scrub-b", 3)
+	bC := seedBucket("scrub-c", 2)
+
+	s := NewScrubber(db, st, discardLogger(), time.Hour, 0, 1)
+
+	// Run 1: all 3 buckets visit their first object, none wraps.
+	s.RunIncremental(1)
+	if cov := s.Coverage(); cov.LastFullScan != "" {
+		t.Fatalf("run 1: unexpected LastFullScan=%q", cov.LastFullScan)
+	}
+
+	// Delete bucket C (remove its objects first so DeleteBucket succeeds).
+	if _, err := db.DeleteObjectMeta(bC.ID, "a.txt"); err != nil {
+		t.Fatalf("delete C a.txt: %v", err)
+	}
+	if _, err := db.DeleteObjectMeta(bC.ID, "b.txt"); err != nil {
+		t.Fatalf("delete C b.txt: %v", err)
+	}
+	if err := db.DeleteBucket(bC.Name); err != nil {
+		t.Fatalf("DeleteBucket(C): %v", err)
+	}
+
+	// Run 2: A wraps (wrappedBuckets[A]=true), B visits 2nd object, C is pruned from lastKey/wrappedBuckets.
+	s.RunIncremental(1)
+	s.mu.Lock()
+	_, hasCKey := s.lastKey[bC.ID]
+	_, hasCWrap := s.wrappedBuckets[bC.ID]
+	s.mu.Unlock()
+	if hasCKey || hasCWrap {
+		t.Fatalf("deleted bucket C still present: lastKey=%v wrapped=%v", hasCKey, hasCWrap)
+	}
+	if cov := s.Coverage(); cov.LastFullScan != "" {
+		t.Fatalf("run 2: unexpected LastFullScan=%q while B not wrapped", cov.LastFullScan)
+	}
+
+	// Run 3: A visits its 1st object again (lastVisited != ""), B visits 3rd object.
+	s.RunIncremental(1)
+	if cov := s.Coverage(); cov.LastFullScan != "" {
+		t.Fatalf("run 3: unexpected LastFullScan=%q while B not wrapped", cov.LastFullScan)
+	}
+
+	// Run 4: B wraps -> both A and B wrapped across ticks -> LastFullScan stamped and wrappedBuckets reset.
+	s.RunIncremental(1)
+	if cov := s.Coverage(); cov.LastFullScan == "" {
+		t.Fatalf("run 4: expected LastFullScan to be stamped across multi-bucket ticks")
+	}
+	s.mu.Lock()
+	wrappedLen := len(s.wrappedBuckets)
+	s.mu.Unlock()
+	if wrappedLen != 0 {
+		t.Fatalf("wrappedBuckets should be cleared after full scan, got %d", wrappedLen)
+	}
+	_ = bA
+	_ = bB
+}
+
+func TestNewScrubber_LimiterBurstClamped(t *testing.T) {
+	db, st := openTestDB(t)
+	sLow := NewScrubber(db, st, discardLogger(), time.Hour, 1024, 10)
+	if got := sLow.bytesLimiter.Burst(); got != 1<<20 {
+		t.Fatalf("low rate burst = %d, want %d", got, 1<<20)
+	}
+	sMid := NewScrubber(db, st, discardLogger(), time.Hour, 10<<20, 10)
+	if got := sMid.bytesLimiter.Burst(); got != 10<<20 {
+		t.Fatalf("mid rate burst = %d, want %d", got, 10<<20)
+	}
+	sHigh := NewScrubber(db, st, discardLogger(), time.Hour, 100<<20, 10)
+	if got := sHigh.bytesLimiter.Burst(); got != 50<<20 {
+		t.Fatalf("high rate burst = %d, want %d", got, 50<<20)
 	}
 }

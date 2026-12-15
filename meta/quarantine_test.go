@@ -180,3 +180,51 @@ func TestValidAction(t *testing.T) {
 		}
 	}
 }
+
+func TestQuarantineObjectWithRefIfMatch_AndSetQuarantineRef(t *testing.T) {
+	db := openExtraTestDB(t)
+	active := seedQuarantineObject(t, db, 11, false)
+
+	// Wrong locationRef must not quarantine or mutate.
+	ok, err := db.QuarantineObjectWithRefIfMatch(active.BucketID, active.Key, "buckets/wrong/loc", "quarantine/q1")
+	if err != nil {
+		t.Fatalf("QuarantineObjectWithRefIfMatch wrong loc: %v", err)
+	}
+	if ok {
+		t.Fatal("expected false when locationRef does not match")
+	}
+
+	// Matching locationRef transitions to quarantined and persists QuarantineRef.
+	ok, err = db.QuarantineObjectWithRefIfMatch(active.BucketID, active.Key, active.LocationRef, "quarantine/q1")
+	if err != nil || !ok {
+		t.Fatalf("QuarantineObjectWithRefIfMatch: ok=%v err=%v", ok, err)
+	}
+	got, err := db.GetObjectMetaAny(active.BucketID, active.Key)
+	if err != nil {
+		t.Fatalf("GetObjectMetaAny: %v", err)
+	}
+	if got.State != "quarantined" || got.QuarantineRef != "quarantine/q1" {
+		t.Fatalf("got state=%q quarantine_ref=%q", got.State, got.QuarantineRef)
+	}
+
+	// SetQuarantineRef updates ref when quarantined and locationRef matches.
+	if err := db.SetQuarantineRef(active.BucketID, active.Key, "buckets/other", "quarantine/q2"); !errors.Is(err, ErrObjectNotQuarantined) {
+		t.Fatalf("SetQuarantineRef mismatched location: got %v, want ErrObjectNotQuarantined", err)
+	}
+	if err := db.SetQuarantineRef(active.BucketID, active.Key, active.LocationRef, "quarantine/q2"); err != nil {
+		t.Fatalf("SetQuarantineRef: %v", err)
+	}
+	got, _ = db.GetObjectMetaAny(active.BucketID, active.Key)
+	if got.QuarantineRef != "quarantine/q2" {
+		t.Fatalf("QuarantineRef = %q, want quarantine/q2", got.QuarantineRef)
+	}
+
+	// RestoreQuarantinedObject clears QuarantineRef.
+	if err := db.RestoreQuarantinedObject(active.BucketID, active.Key, active.ObjectID); err != nil {
+		t.Fatalf("RestoreQuarantinedObject: %v", err)
+	}
+	got, _ = db.GetObjectMetaAny(active.BucketID, active.Key)
+	if got.State != "active" || got.QuarantineRef != "" {
+		t.Fatalf("after restore: state=%q quarantine_ref=%q", got.State, got.QuarantineRef)
+	}
+}

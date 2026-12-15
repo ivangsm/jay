@@ -265,13 +265,18 @@ type PutResult struct {
 // The caller is responsible for setting Content-Length / Content-Type headers
 // on HTTP responses — PutObject only fills *meta.Object and returns it.
 func (s *Service) PutObject(
-	_ context.Context,
+	ctx context.Context,
 	token *meta.Token,
 	bucketName, key, contentType string,
 	body io.Reader,
 	opts PutOptions,
 	identity Identity,
 ) (*meta.Object, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	bucket := identity.Bucket
 	if bucket == nil || bucket.Name != bucketName {
 		var err error
@@ -303,6 +308,9 @@ func (s *Service) PutObject(
 	if body != nil {
 		src = body
 	}
+	if ctx != nil {
+		src = &ctxReader{ctx: ctx, r: src}
+	}
 
 	// Cap the body at max+1 bytes: if the store ends up writing more than max,
 	// the client sent an over-sized object. Reading one extra byte is what lets
@@ -328,6 +336,11 @@ func (s *Service) PutObject(
 	// deleting it afterwards.
 	var seenSize int64
 	verify := func(sha256Hex string, size int64) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		seenSize = size
 		if maxSize > 0 && size > maxSize {
 			return ErrObjectTooLarge
@@ -379,7 +392,7 @@ func (s *Service) PutObject(
 		ChecksumSHA256:  checksum,
 		LocationRef:     locationRef,
 		CreatedAt:       time.Now().UTC(),
-		MetadataHeaders: opts.UserMetadata,
+		MetadataHeaders: sanitizeUserMetadata(opts.UserMetadata),
 	}
 
 	prev, err := s.db.PutObjectMeta(obj)
@@ -412,12 +425,17 @@ func (s *Service) PutObject(
 // If w is nil, GetObject returns the Object without streaming bytes — this is
 // HEAD semantics. Callers should prefer HeadObject for clarity.
 func (s *Service) GetObject(
-	_ context.Context,
+	ctx context.Context,
 	token *meta.Token,
 	bucketName, key string,
 	w io.Writer,
 	identity Identity,
 ) (*meta.Object, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	bucket, obj, err := s.lookupBucketAndObject(bucketName, key, identity.Bucket)
 	if err != nil {
 		return nil, err
@@ -462,11 +480,16 @@ func (s *Service) OpenObjectFile(obj *meta.Object) (*os.File, error) {
 
 // HeadObject returns object metadata only — no body stream.
 func (s *Service) HeadObject(
-	_ context.Context,
+	ctx context.Context,
 	token *meta.Token,
 	bucketName, key string,
 	identity Identity,
 ) (*meta.Object, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	bucket, obj, err := s.lookupBucketAndObject(bucketName, key, identity.Bucket)
 	if err != nil {
 		return nil, err
@@ -480,11 +503,16 @@ func (s *Service) HeadObject(
 // DeleteObject marks the object deleted in metadata and GCs its physical file.
 // Returns nil if the object did not exist (S3 semantics: DELETE is idempotent).
 func (s *Service) DeleteObject(
-	_ context.Context,
+	ctx context.Context,
 	token *meta.Token,
 	bucketName, key string,
 	identity Identity,
 ) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	bucket, _, err := s.lookupBucketAndObject(bucketName, key, identity.Bucket)
 	if err != nil && !errors.Is(err, ErrObjectNotFound) {
 		return err
@@ -508,6 +536,161 @@ func (s *Service) DeleteObject(
 		s.log.Warn("objops: gc deleted object", "err", err, "location", obj.LocationRef)
 	}
 	return nil
+}
+
+// DeleteBatchResult reports the per-key outcome of DeleteObjectsBatch.
+type DeleteBatchResult struct {
+	Key string
+	Err error
+}
+
+// DeleteObjectsBatch resolves the bucket once, authorizes each key individually,
+// deletes all authorized keys in a single bbolt transaction, and GCs their
+// physical files outside the transaction.
+func (s *Service) DeleteObjectsBatch(
+	ctx context.Context,
+	token *meta.Token,
+	bucketName string,
+	keys []string,
+	identity Identity,
+) ([]DeleteBatchResult, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	bucket := identity.Bucket
+	if bucket == nil || bucket.Name != bucketName {
+		var err error
+		bucket, err = s.resolveBucket(bucketName)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	delID := identity
+	delID.Action = meta.ActionObjectDelete
+
+	results := make([]DeleteBatchResult, len(keys))
+	authorizedKeys := make([]string, 0, len(keys))
+	for i, key := range keys {
+		results[i].Key = key
+		if err := s.authorize(bucket, delID, token, key); err != nil {
+			results[i].Err = err
+			continue
+		}
+		authorizedKeys = append(authorizedKeys, key)
+	}
+	if len(authorizedKeys) == 0 {
+		return results, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	deleted, err := s.db.DeleteObjectsBatch(bucket.ID, authorizedKeys)
+	if err != nil {
+		if errors.Is(err, meta.ErrBucketNotFound) {
+			return nil, ErrBucketNotFound
+		}
+		return nil, err
+	}
+	for _, obj := range deleted {
+		if obj == nil || obj.LocationRef == "" {
+			continue
+		}
+		if err := s.store.DeleteObject(obj.LocationRef); err != nil {
+			s.log.Warn("objops: gc deleted object", "err", err, "location", obj.LocationRef)
+		}
+	}
+	return results, nil
+}
+
+const userMetaPrefix = "x-amz-meta-"
+
+// sanitizeUserMetadata filters and sanitizes user metadata entries so only
+// valid lowercase RFC 9110 header tokens prefixed with "x-amz-meta-" are
+// persisted, stripping CR, LF, NUL, and ASCII control characters (except \t)
+// from values.
+func sanitizeUserMetadata(raw map[string]string) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var clean map[string]string
+	for k, v := range raw {
+		sk, ok := sanitizeMetadataKey(k)
+		if !ok || !strings.HasPrefix(sk, userMetaPrefix) || len(sk) == len(userMetaPrefix) {
+			continue
+		}
+		if clean == nil {
+			clean = make(map[string]string, len(raw))
+		}
+		clean[sk] = sanitizeMetadataValue(v)
+	}
+	return clean
+}
+
+func sanitizeMetadataKey(k string) (string, bool) {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r >= 0x7f {
+			return -1
+		}
+		return r
+	}, k)
+	if cleaned == "" {
+		return "", false
+	}
+	cleaned = strings.ToLower(cleaned)
+	for i := range len(cleaned) {
+		if !isHTTPTokenChar(cleaned[i]) {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
+func sanitizeMetadataValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\x00' || (r < 0x20 && r != '\t') || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+}
+
+func isHTTPTokenChar(c byte) bool {
+	if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+// ctxReader aborts reads with ctx.Err() as soon as ctx is cancelled.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr *ctxReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := cr.r.Read(p)
+	if err == nil {
+		if cerr := cr.ctx.Err(); cerr != nil {
+			return n, cerr
+		}
+	}
+	return n, err
 }
 
 // isChunkedBodyRejection reports whether err is the aws-chunked decoder

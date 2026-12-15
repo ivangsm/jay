@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ivangsm/jay/meta"
@@ -69,6 +70,7 @@ type Store struct {
 
 	// fsyncErrorHook is invoked (nil-safe) whenever an fsync call fails
 	// anywhere in the store. Used to increment the FsyncFailures metric.
+	fsyncHookMu    sync.RWMutex
 	fsyncErrorHook func(err error)
 }
 
@@ -86,15 +88,66 @@ func New(dataDir string) (*Store, error) {
 // the store. Safe to call with nil to clear. Callers typically wire this to
 // a metrics counter.
 func (s *Store) SetFsyncErrorHook(fn func(err error)) {
+	s.fsyncHookMu.Lock()
 	s.fsyncErrorHook = fn
+	s.fsyncHookMu.Unlock()
 }
 
 // reportFsyncErr invokes the fsync hook if set. Non-blocking, nil-safe.
 func (s *Store) reportFsyncErr(err error) {
-	if s == nil || s.fsyncErrorHook == nil || err == nil {
+	if s == nil || err == nil {
 		return
 	}
-	s.fsyncErrorHook(err)
+	s.fsyncHookMu.RLock()
+	fn := s.fsyncErrorHook
+	s.fsyncHookMu.RUnlock()
+	if fn != nil {
+		fn(err)
+	}
+}
+
+// mkdirAllDurable creates targetDir (and any missing parent directories) and
+// fsyncs every newly created directory from the deepest one up to the first
+// pre-existing ancestor (inclusive), bounded by s.dataDir.
+func (s *Store) mkdirAllDurable(targetDir string) error {
+	cleanTarget := filepath.Clean(targetDir)
+	if _, err := os.Stat(cleanTarget); err == nil {
+		return nil
+	}
+
+	root := filepath.Clean(s.dataDir)
+	var dirsToSync []string
+	cur := cleanTarget
+	for {
+		_, err := os.Stat(cur)
+		dirsToSync = append(dirsToSync, cur)
+		if err == nil {
+			break
+		}
+		if cur == root {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		if root != "." && !strings.HasPrefix(parent, root+string(filepath.Separator)) && parent != root {
+			break
+		}
+		cur = parent
+	}
+
+	if err := os.MkdirAll(cleanTarget, 0o755); err != nil {
+		return err
+	}
+
+	for _, dir := range dirsToSync {
+		if err := fsyncDir(dir); err != nil {
+			s.reportFsyncErr(err)
+			return err
+		}
+	}
+	return nil
 }
 
 // ObjectPath returns the relative location_ref for a given bucket and object ID.
@@ -189,9 +242,9 @@ func (s *Store) WriteObjectVerified(bucketID, objectID string, body io.Reader, v
 	locationRef = ObjectPath(bucketID, objectID)
 	finalPath := s.absPath(locationRef)
 
-	// Ensure parent directory exists
+	// Ensure parent directory exists durably
 	parentDir := filepath.Dir(finalPath)
-	if err = os.MkdirAll(parentDir, 0o755); err != nil {
+	if err = s.mkdirAllDurable(parentDir); err != nil {
 		return "", 0, "", fmt.Errorf("store: mkdir: %w", err)
 	}
 
@@ -236,6 +289,14 @@ func (s *Store) DeleteObject(locationRef string) error {
 }
 
 // Quarantine moves a file from its location to the quarantine directory.
+// See QuarantineWithRef for destination naming and durability guarantees.
+func (s *Store) Quarantine(locationRef string) error {
+	_, err := s.QuarantineWithRef(locationRef)
+	return err
+}
+
+// QuarantineWithRef moves a file from locationRef into quarantine/ and returns
+// its relative quarantineRef (e.g. "quarantine/<flat>.<nanos>").
 //
 // The destination name is derived from the FULL locationRef (path separators
 // flattened) plus a nanosecond suffix, not from its basename: multipart parts
@@ -243,34 +304,134 @@ func (s *Store) DeleteObject(locationRef string) error {
 // would silently clobber a previously quarantined part from another upload.
 // The quarantine directory is fsync'd after the rename so the entry survives
 // a crash — quarantined files are forensic evidence of corruption.
-func (s *Store) Quarantine(locationRef string) error {
+func (s *Store) QuarantineWithRef(locationRef string) (string, error) {
 	src, err := s.SafePath(locationRef)
 	if err != nil {
-		return err
+		return "", err
 	}
 	qdir := filepath.Join(s.dataDir, "quarantine")
 	if err := os.MkdirAll(qdir, 0o755); err != nil {
-		return fmt.Errorf("store: quarantine: create dir: %w", err)
+		return "", fmt.Errorf("store: quarantine: create dir: %w", err)
 	}
 
 	flat := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(locationRef)), "/", "_")
-	dst := filepath.Join(qdir, fmt.Sprintf("%s.%d", flat, time.Now().UnixNano()))
+	name := fmt.Sprintf("%s.%d", flat, time.Now().UnixNano())
+	dst := filepath.Join(qdir, name)
 	// Nanosecond timestamps can still collide under a parallel scrub; probe
 	// for a free name rather than overwrite existing evidence.
 	for i := 1; ; i++ {
 		if _, statErr := os.Lstat(dst); os.IsNotExist(statErr) {
 			break
 		}
-		dst = filepath.Join(qdir, fmt.Sprintf("%s.%d-%d", flat, time.Now().UnixNano(), i))
+		name = fmt.Sprintf("%s.%d-%d", flat, time.Now().UnixNano(), i)
+		dst = filepath.Join(qdir, name)
 	}
 
 	if err := os.Rename(src, dst); err != nil {
-		return fmt.Errorf("store: quarantine: %w", err)
+		return "", fmt.Errorf("store: quarantine: %w", err)
 	}
 	if err := fsyncDir(qdir); err != nil {
-		return fmt.Errorf("store: quarantine: fsync dir: %w", err)
+		s.reportFsyncErr(err)
+		return "", fmt.Errorf("store: quarantine: fsync dir: %w", err)
+	}
+	return filepath.Join("quarantine", name), nil
+}
+
+// RestoreFromQuarantine moves a quarantined file at quarantineRef (must resolve
+// under quarantine/) back to locationRef (must resolve under buckets/*/objects/).
+// Parent directories are created durably before the rename and directories are
+// fsynced afterwards. Falls back to copy+rename if src and dst span devices.
+func (s *Store) RestoreFromQuarantine(quarantineRef, locationRef string) error {
+	src, err := s.SafePath(quarantineRef)
+	if err != nil {
+		return err
+	}
+	qRoot := filepath.Join(filepath.Clean(s.dataDir), "quarantine") + string(filepath.Separator)
+	if !strings.HasPrefix(src, qRoot) {
+		return errInvalidLocationRef
+	}
+
+	dst, err := s.SafePath(locationRef)
+	if err != nil {
+		return err
+	}
+	bRoot := filepath.Join(filepath.Clean(s.dataDir), "buckets") + string(filepath.Separator)
+	if !strings.HasPrefix(dst, bRoot) {
+		return errInvalidLocationRef
+	}
+	relBucket := strings.TrimPrefix(dst, bRoot)
+	parts := strings.Split(relBucket, string(filepath.Separator))
+	if len(parts) < 3 || parts[0] == "" || parts[1] != "objects" || parts[2] == "" {
+		return errInvalidLocationRef
+	}
+
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("store: restore from quarantine: stat: %w", err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("store: restore from quarantine: %w", errInvalidLocationRef)
+	}
+
+	parentDir := filepath.Dir(dst)
+	if err := s.mkdirAllDurable(parentDir); err != nil {
+		return fmt.Errorf("store: restore from quarantine: mkdir: %w", err)
+	}
+
+	if err := os.Rename(src, dst); err != nil {
+		if !errors.Is(err, syscall.EXDEV) {
+			return fmt.Errorf("store: restore from quarantine: rename: %w", err)
+		}
+		if cerr := s.copyFileAndRemoveSrc(src, dst, parentDir); cerr != nil {
+			return fmt.Errorf("store: restore from quarantine: %w", cerr)
+		}
+	}
+
+	if err := fsyncDir(parentDir); err != nil {
+		s.reportFsyncErr(err)
+		return fmt.Errorf("store: restore from quarantine: fsync dst dir: %w", err)
+	}
+	if err := fsyncDir(filepath.Dir(src)); err != nil {
+		s.reportFsyncErr(err)
+		return fmt.Errorf("store: restore from quarantine: fsync src dir: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) copyFileAndRemoveSrc(src, dst, dstDir string) (err error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	tmpFile, err := os.CreateTemp(dstDir, ".restore-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		if err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err = io.Copy(tmpFile, in); err != nil {
+		return err
+	}
+	if err = tmpFile.Sync(); err != nil {
+		s.reportFsyncErr(err)
+		return err
+	}
+	if err = tmpFile.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	tmpPath = dst
+	return os.Remove(src)
 }
 
 // CleanTmp removes all files in the tmp directory. Best-effort: an error on
@@ -332,8 +493,8 @@ func (s *Store) RemoveBucketDir(bucketID string) error {
 }
 
 // VerifyChecksum reads the file at locationRef and returns whether its SHA-256
-// matches expected. Uses a 1 MiB buffered reader to reduce syscall overhead
-// on large objects.
+// matches expected. Uses a 1 MiB read buffer to reduce syscall overhead on
+// large objects.
 func (s *Store) VerifyChecksum(locationRef, expected string) (bool, string, error) {
 	return s.VerifyChecksumRateLimited(locationRef, expected, nil)
 }
@@ -343,6 +504,15 @@ func (s *Store) VerifyChecksum(locationRef, expected string) (bool, string, erro
 // The limiter's burst size must be >= the chunk size (1 MiB); callers that
 // construct the limiter should size the burst accordingly.
 func (s *Store) VerifyChecksumRateLimited(locationRef, expected string, limiter *rate.Limiter) (bool, string, error) {
+	return s.VerifyChecksumRateLimitedCtx(context.Background(), locationRef, expected, limiter)
+}
+
+// VerifyChecksumRateLimitedCtx behaves like VerifyChecksumRateLimited and
+// honors ctx cancellation before each read and during rate-limiter waits.
+func (s *Store) VerifyChecksumRateLimitedCtx(ctx context.Context, locationRef, expected string, limiter *rate.Limiter) (bool, string, error) {
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
 	p, err := s.SafePath(locationRef)
 	if err != nil {
 		return false, "", err
@@ -354,32 +524,29 @@ func (s *Store) VerifyChecksumRateLimited(locationRef, expected string, limiter 
 	defer func() { _ = f.Close() }()
 
 	const chunkSize = 1 << 20 // 1 MiB
-	buf := bufio.NewReaderSize(f, chunkSize)
 	h := sha256.New()
+	scratch := make([]byte, chunkSize)
 
-	if limiter == nil {
-		if _, err := io.Copy(h, buf); err != nil {
+	for {
+		if err := ctx.Err(); err != nil {
 			return false, "", err
 		}
-	} else {
-		ctx := context.Background()
-		scratch := make([]byte, chunkSize)
-		for {
-			n, rerr := buf.Read(scratch)
-			if n > 0 {
+		n, rerr := f.Read(scratch)
+		if n > 0 {
+			if limiter != nil {
 				if werr := limiter.WaitN(ctx, n); werr != nil {
 					return false, "", werr
 				}
-				if _, werr := h.Write(scratch[:n]); werr != nil {
-					return false, "", werr
-				}
 			}
-			if rerr == io.EOF {
-				break
+			if _, werr := h.Write(scratch[:n]); werr != nil {
+				return false, "", werr
 			}
-			if rerr != nil {
-				return false, "", rerr
-			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return false, "", rerr
 		}
 	}
 

@@ -10,10 +10,14 @@
 package maintenance
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -101,39 +105,52 @@ func deviceOf(path string) (uint64, error) {
 	return deviceNumber(&st), nil
 }
 
-// Run creates a consistent snapshot of the bbolt database and verifies it.
-// It uses the shared meta.DB handle's Backup method which runs inside a
-// read transaction — no second bolt handle is opened. A snapshot that fails
-// verification is deleted and reported as an error: a backup that cannot be
-// restored is worse than no backup, because it silently satisfies retention.
+// Run creates a consistent snapshot of the bbolt database, verifies it
+// (including bbolt B+tree integrity via tx.Check), and atomically renames it
+// into place. It writes to a temp file in the same directory so a failed or
+// interrupted snapshot never leaves a partial .db file behind.
 //
 // The snapshot holds metadata only. See SnapshotCovers and SnapshotOmits.
 func (bm *BackupManager) Run() (string, error) {
 	ts := time.Now().UTC().Format("20060102T150405Z")
 	backupPath := filepath.Join(bm.backupDir, fmt.Sprintf("jay-%s.db", ts))
 
-	f, err := os.OpenFile(backupPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	tmpFile, err := os.CreateTemp(bm.backupDir, ".jay-backup-*.tmp")
 	if err != nil {
-		return "", fmt.Errorf("backup: create file: %w", err)
+		return "", fmt.Errorf("backup: create temp file: %w", err)
 	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	if err := bm.db.Backup(f); err != nil {
-		_ = f.Close()
-		_ = os.Remove(backupPath)
+	if err := bm.db.Backup(tmpFile); err != nil {
 		return "", fmt.Errorf("backup: write snapshot: %w", err)
 	}
 
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
+	if err := tmpFile.Sync(); err != nil {
 		return "", fmt.Errorf("backup: fsync: %w", err)
 	}
-	if err := f.Close(); err != nil {
+	if err := tmpFile.Close(); err != nil {
 		return "", fmt.Errorf("backup: close: %w", err)
 	}
 
-	result, err := bm.verifyAndCleanup(backupPath)
+	result, err := bm.verifyAndCleanup(tmpPath)
 	if err != nil {
 		return "", err
+	}
+
+	if err := os.Rename(tmpPath, backupPath); err != nil {
+		return "", fmt.Errorf("backup: rename snapshot: %w", err)
+	}
+	committed = true
+
+	if err := fsyncDir(bm.backupDir); err != nil {
+		return "", fmt.Errorf("backup: fsync dir: %w", err)
 	}
 
 	// The two scope fields are not decoration. "backup completed and verified"
@@ -184,6 +201,14 @@ func (bm *BackupManager) Verify(backupPath string) (*BackupVerifyResult, error) 
 	result := &BackupVerifyResult{}
 
 	err = db.View(func(tx *bolt.Tx) error {
+		var checkErrs []error
+		for checkErr := range tx.Check() {
+			checkErrs = append(checkErrs, checkErr)
+		}
+		if len(checkErrs) > 0 {
+			return fmt.Errorf("verify: consistency check: %w", errors.Join(checkErrs...))
+		}
+
 		// Check required buckets exist
 		for _, name := range []string{"accounts", "buckets", "buckets_by_id", "tokens", "sys"} {
 			if tx.Bucket([]byte(name)) == nil {
@@ -246,7 +271,7 @@ type BackupVerifyResult struct {
 	TokenCount  int
 }
 
-// Prune removes backups older than the given retention period, keeping at least minKeep.
+// Prune removes valid backups older than the given retention period, keeping at least minKeep most recent.
 func (bm *BackupManager) Prune(retention time.Duration, minKeep int) (int, error) {
 	entries, err := os.ReadDir(bm.backupDir)
 	if err != nil {
@@ -254,13 +279,14 @@ func (bm *BackupManager) Prune(retention time.Duration, minKeep int) (int, error
 	}
 
 	type backupFile struct {
+		name    string
 		path    string
 		modTime time.Time
 	}
 
 	var backups []backupFile
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || !isBackupFile(e.Name()) {
 			continue
 		}
 		info, err := e.Info()
@@ -268,31 +294,54 @@ func (bm *BackupManager) Prune(retention time.Duration, minKeep int) (int, error
 			continue
 		}
 		backups = append(backups, backupFile{
+			name:    e.Name(),
 			path:    filepath.Join(bm.backupDir, e.Name()),
 			modTime: info.ModTime(),
 		})
 	}
 
+	if minKeep < 0 {
+		minKeep = 0
+	}
 	if len(backups) <= minKeep {
 		return 0, nil
 	}
 
+	// Sort oldest-first so the minKeep newest files are always preserved.
+	slices.SortFunc(backups, func(a, b backupFile) int {
+		if c := a.modTime.Compare(b.modTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+
 	cutoff := time.Now().Add(-retention)
 	removed := 0
-	// Keep at least minKeep most recent
 	removable := len(backups) - minKeep
-	for _, b := range backups {
-		if removable <= 0 {
-			break
-		}
+	for _, b := range backups[:removable] {
 		if b.modTime.Before(cutoff) {
 			if err := os.Remove(b.path); err == nil {
 				removed++
-				removable--
 				bm.log.Info("pruned backup", "path", b.path)
 			}
 		}
 	}
 
 	return removed, nil
+}
+
+func isBackupFile(name string) bool {
+	if strings.HasPrefix(name, ".") || strings.Contains(name, ".tmp") {
+		return false
+	}
+	return strings.HasSuffix(name, ".db") || strings.HasSuffix(name, ".db.gz")
+}
+
+func fsyncDir(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }

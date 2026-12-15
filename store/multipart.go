@@ -13,11 +13,32 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // PartPath returns the relative path for a multipart part.
 func PartPath(uploadID string, partNumber int) string {
 	return filepath.Join("multipart", uploadID, fmt.Sprintf("part-%05d", partNumber))
+}
+
+// PartPathVersioned returns a token-versioned relative path for a multipart
+// part inside the upload's directory so concurrent retries of the same
+// partNumber write to distinct files instead of truncating in place.
+func PartPathVersioned(uploadID string, partNumber int, token string) (string, error) {
+	if !validPartComponent(uploadID) || !validPartComponent(token) {
+		return "", errInvalidLocationRef
+	}
+	if partNumber < 1 {
+		return "", fmt.Errorf("store: invalid part number %d", partNumber)
+	}
+	return filepath.Join("multipart", uploadID, fmt.Sprintf("part-%05d-%s", partNumber, token)), nil
+}
+
+func validPartComponent(s string) bool {
+	return s != "" &&
+		!strings.ContainsRune(s, 0) &&
+		!strings.Contains(s, "..") &&
+		!strings.ContainsAny(s, "/\\")
 }
 
 // WritePart writes a multipart part to disk with fsync.
@@ -36,13 +57,26 @@ func (s *Store) WritePart(uploadID string, partNumber int, body io.Reader) (chec
 // on the file part N already occupies. Refusing after the rename would have
 // destroyed the previously accepted part while its metadata still pointed at it.
 func (s *Store) WritePartVerified(uploadID string, partNumber int, body io.Reader, verify WriteVerifier) (checksum string, size int64, locationRef string, err error) {
-	locationRef = PartPath(uploadID, partNumber)
+	return s.writePartToLocation(PartPath(uploadID, partNumber), body, verify)
+}
+
+// WritePartVersionedVerified writes a multipart part to a token-versioned path
+// (PartPathVersioned) and calls verify (when non-nil) between fsync and rename.
+func (s *Store) WritePartVersionedVerified(uploadID string, partNumber int, token string, body io.Reader, verify WriteVerifier) (checksum string, size int64, locationRef string, err error) {
+	loc, err := PartPathVersioned(uploadID, partNumber, token)
+	if err != nil {
+		return "", 0, "", err
+	}
+	return s.writePartToLocation(loc, body, verify)
+}
+
+func (s *Store) writePartToLocation(locationRef string, body io.Reader, verify WriteVerifier) (checksum string, size int64, retRef string, err error) {
 	finalPath, err := s.SafePath(locationRef)
 	if err != nil {
 		return "", 0, "", err
 	}
 
-	if err = os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
+	if err = s.mkdirAllDurable(filepath.Dir(finalPath)); err != nil {
 		return "", 0, "", fmt.Errorf("store: mkdir part: %w", err)
 	}
 
@@ -158,7 +192,7 @@ func (s *Store) AssembleParts(bucketID, objectID string, partLocations []string)
 		return "", 0, "", err
 	}
 
-	if err = os.MkdirAll(filepath.Dir(finalPath), 0o755); err != nil {
+	if err = s.mkdirAllDurable(filepath.Dir(finalPath)); err != nil {
 		return "", 0, "", fmt.Errorf("store: mkdir assembled: %w", err)
 	}
 

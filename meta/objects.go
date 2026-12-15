@@ -5,7 +5,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -202,6 +201,58 @@ func (db *DB) DeleteObjectMeta(bucketID, key string) (*Object, error) {
 	return &obj, nil
 }
 
+// DeleteObjectsBatch deletes all existing active objects for keys in bucketID
+// within a single bbolt write transaction, updating bucket_stats once and
+// firing the deletion hook once if at least one object was deleted.
+func (db *DB) DeleteObjectsBatch(bucketID string, keys []string) ([]*Object, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	var (
+		deleted      []*Object
+		deletedCount int64
+		deletedSize  int64
+	)
+	err := db.bolt.Update(func(tx *bolt.Tx) error {
+		bk := tx.Bucket(objectsBucketName(bucketID))
+		if bk == nil {
+			return ErrBucketNotFound
+		}
+		for _, key := range keys {
+			data := bk.Get([]byte(key))
+			if data == nil {
+				continue
+			}
+			var obj Object
+			if err := decodeObject(data, &obj); err != nil {
+				return err
+			}
+			if obj.State != "active" {
+				continue
+			}
+			if err := bk.Delete([]byte(key)); err != nil {
+				return err
+			}
+			deleted = append(deleted, &obj)
+			deletedCount++
+			deletedSize += obj.SizeBytes
+		}
+		if deletedCount > 0 {
+			if err := addBucketStat(tx, bucketID, -deletedCount, -deletedSize); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(deleted) > 0 {
+		db.fireDeletionHook()
+	}
+	return deleted, nil
+}
+
 // ListObjectsResult holds the result of a ListObjects call.
 type ListObjectsResult struct {
 	Objects        []Object
@@ -274,6 +325,7 @@ func (db *DB) ListObjects(bucketID, prefix, delimiter, startAfter string, maxKey
 		}
 
 		truncated := db.consumeListBatch(batch, listPage{
+			bucketID:     bucketID,
 			prefix:       prefix,
 			delimiter:    delimiter,
 			maxKeys:      maxKeys,
@@ -350,6 +402,7 @@ func (db *DB) readListBatch(bucketID, prefix, startAfter string, cursor *listCur
 
 // listPage is the mutable state one batch contributes to.
 type listPage struct {
+	bucketID     string
 	prefix       string
 	delimiter    string
 	maxKeys      int
@@ -373,10 +426,10 @@ func (db *DB) consumeListBatch(batch []kvPair, page listPage) (truncated bool) {
 
 		var obj Object
 		if err := decodeObject(p.val, &obj); err != nil {
-			// A corrupt record is logged and stepped over rather than failing
+			// A corrupt record is reported and stepped over rather than failing
 			// the listing: one unreadable object must not make a whole bucket
 			// unlistable.
-			slog.Warn("meta: corrupt object record", "key", key, "err", err)
+			db.reportDecodeFailure(objectsBucketName(page.bucketID), key, err)
 			page.cursor.lastConsumed = key
 			continue
 		}
@@ -473,22 +526,129 @@ func (db *DB) QuarantineObject(bucketID, key string) error {
 	})
 }
 
+// QuarantineObjectIfMatch atomically transitions an active object to
+// "quarantined" only if its ObjectID still matches expectedObjectID.
+// Returns (false, nil) without mutating anything when the bucket or key is
+// missing, the object is not active, or its ObjectID differs.
+func (db *DB) QuarantineObjectIfMatch(bucketID, key, expectedObjectID string) (bool, error) {
+	return db.quarantineObjectIf(bucketID, key, "", func(obj *Object) bool {
+		return obj.State == "active" && obj.ObjectID == expectedObjectID
+	})
+}
+
+// QuarantineObjectWithRefIfMatch atomically transitions an active object to
+// "quarantined" with QuarantineRef set, only if its LocationRef still matches
+// expectedLocationRef. Returns (false, nil) without mutating anything when the
+// bucket or key is missing, the object is not active, or its LocationRef differs.
+func (db *DB) QuarantineObjectWithRefIfMatch(bucketID, key, expectedLocationRef, quarantineRef string) (bool, error) {
+	return db.quarantineObjectIf(bucketID, key, quarantineRef, func(obj *Object) bool {
+		return obj.State == "active" && obj.LocationRef == expectedLocationRef
+	})
+}
+
+func (db *DB) quarantineObjectIf(bucketID, key, quarantineRef string, match func(*Object) bool) (bool, error) {
+	var quarantined bool
+	err := db.bolt.Update(func(tx *bolt.Tx) error {
+		bk := tx.Bucket(objectsBucketName(bucketID))
+		if bk == nil {
+			return nil
+		}
+		data := bk.Get([]byte(key))
+		if data == nil {
+			return nil
+		}
+		var obj Object
+		if err := decodeObject(data, &obj); err != nil {
+			return err
+		}
+		if !match(&obj) {
+			return nil
+		}
+		obj.State = "quarantined"
+		if quarantineRef != "" {
+			obj.QuarantineRef = quarantineRef
+		}
+		obj.UpdatedAt = time.Now().UTC()
+		updated, err := encodeObject(&obj)
+		if err != nil {
+			return err
+		}
+		if err := bk.Put([]byte(key), updated); err != nil {
+			return err
+		}
+		if err := addBucketStat(tx, bucketID, -1, -obj.SizeBytes); err != nil {
+			return err
+		}
+		quarantined = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return quarantined, nil
+}
+
+// SetQuarantineRef records the quarantine/ path of an already-quarantined object.
+// When locationRef is non-empty, the update only proceeds if obj.LocationRef
+// still matches locationRef, preventing a stale ref from attaching to a
+// concurrently overwritten record.
+func (db *DB) SetQuarantineRef(bucketID, key, locationRef, quarantineRef string) error {
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		bk := tx.Bucket(objectsBucketName(bucketID))
+		if bk == nil {
+			return ErrBucketNotFound
+		}
+		data := bk.Get([]byte(key))
+		if data == nil {
+			return ErrObjectNotFound
+		}
+		var obj Object
+		if err := decodeObject(data, &obj); err != nil {
+			return err
+		}
+		if obj.State != "quarantined" {
+			return ErrObjectNotQuarantined
+		}
+		if locationRef != "" && obj.LocationRef != locationRef {
+			return ErrObjectNotQuarantined
+		}
+		obj.QuarantineRef = quarantineRef
+		obj.UpdatedAt = time.Now().UTC()
+		updated, err := encodeObject(&obj)
+		if err != nil {
+			return err
+		}
+		return bk.Put([]byte(key), updated)
+	})
+}
+
 // ForEachObject iterates all objects in a bucket (all states) and calls fn for each.
 func (db *DB) ForEachObject(bucketID string, fn func(Object) error) error {
-	return db.bolt.View(func(tx *bolt.Tx) error {
+	_, err := db.ScanObjects(bucketID, fn)
+	return err
+}
+
+// ScanObjects iterates all objects in a bucket (all states) and calls fn for each.
+// Corrupt records are skipped, reported via reportDecodeFailure, and counted in
+// decodeFailures.
+func (db *DB) ScanObjects(bucketID string, fn func(Object) error) (decodeFailures int, err error) {
+	err = db.bolt.View(func(tx *bolt.Tx) error {
+		decodeFailures = 0
 		bk := tx.Bucket(objectsBucketName(bucketID))
 		if bk == nil {
 			return nil
 		}
 		return bk.ForEach(func(k, v []byte) error {
 			var obj Object
-			if err := decodeObject(v, &obj); err != nil {
-				slog.Warn("meta: corrupt object record", "key", string(k), "err", err)
+			if derr := decodeObject(v, &obj); derr != nil {
+				decodeFailures++
+				db.reportDecodeFailure(objectsBucketName(bucketID), string(k), derr)
 				return nil
 			}
 			return fn(obj)
 		})
 	})
+	return decodeFailures, err
 }
 
 // GetObjectMetaAny retrieves object metadata regardless of state.
@@ -528,6 +688,7 @@ func (db *DB) RestoreObject(bucketID, key string) error {
 		}
 		wasActive := obj.State == "active"
 		obj.State = "active"
+		obj.QuarantineRef = ""
 		obj.UpdatedAt = time.Now().UTC()
 		updated, err := encodeObject(&obj)
 		if err != nil {
@@ -573,6 +734,7 @@ func (db *DB) RestoreQuarantinedObject(bucketID, key, objectID string) error {
 			return ErrObjectNotQuarantined
 		}
 		obj.State = "active"
+		obj.QuarantineRef = ""
 		obj.UpdatedAt = time.Now().UTC()
 		updated, err := encodeObject(&obj)
 		if err != nil {
@@ -649,6 +811,12 @@ func (db *DB) DeleteObjectMetaAny(bucketID, key string) error {
 		if data == nil {
 			return ErrObjectNotFound
 		}
+		var obj Object
+		if err := decodeObject(data, &obj); err == nil && obj.State == "active" {
+			if err := addBucketStat(tx, bucketID, -1, -obj.SizeBytes); err != nil {
+				return err
+			}
+		}
 		return bk.Delete([]byte(key))
 	})
 }
@@ -678,7 +846,7 @@ func (db *DB) ForEachObjectFrom(bucketID, startKey string, limit int, fn func(Ob
 		for ; k != nil && count < limit; k, v = c.Next() {
 			var obj Object
 			if err := decodeObject(v, &obj); err != nil {
-				slog.Warn("meta: corrupt object record", "key", string(k), "err", err)
+				db.reportDecodeFailure(objectsBucketName(bucketID), string(k), err)
 				continue
 			}
 			lastKey = string(k)

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,6 +33,7 @@ type GC struct {
 	deletionCooldown time.Duration
 	quit             chan struct{}
 	running          atomic.Bool
+	wg               sync.WaitGroup
 
 	// passes counts completed sweeps. It is the only observable that tells
 	// "the loop ran and found nothing" apart from "the loop did not run", which
@@ -65,13 +67,14 @@ func (gc *GC) Start() {
 	if !gc.running.CompareAndSwap(false, true) {
 		return
 	}
-	go gc.loop()
+	gc.wg.Go(gc.loop)
 }
 
-// Stop signals the GC to stop.
+// Stop signals the GC to stop and waits for its loop goroutine to exit.
 func (gc *GC) Stop() {
 	if gc.running.CompareAndSwap(true, false) {
 		close(gc.quit)
+		gc.wg.Wait()
 	}
 }
 

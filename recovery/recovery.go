@@ -83,9 +83,16 @@ func reconcileBucket(
 		return
 	}
 
-	orphanedMeta, knownLocations := findMetadataWithoutFiles(db, st, log, bucket)
+	physicalSet := make(map[string]struct{}, len(physicalFiles))
+	for _, f := range physicalFiles {
+		physicalSet[f] = struct{}{}
+	}
+
+	orphanedMeta, knownLocations, incomplete := findMetadataWithoutFiles(db, log, bucket, physicalSet)
 	quarantineMetadata(db, log, m, bucket, orphanedMeta, tally)
-	quarantineOrphanedFiles(st, log, m, bucket, physicalFiles, knownLocations, tally)
+	if !incomplete {
+		quarantineOrphanedFiles(st, log, m, bucket, physicalFiles, knownLocations, tally)
+	}
 }
 
 // orphanedRecord is an active metadata record whose file is missing.
@@ -102,24 +109,25 @@ type orphanedRecord struct {
 // goroutine can deadlock if the commit has to remap the mmap because the
 // database grew.
 func findMetadataWithoutFiles(
-	db *meta.DB, st *store.Store, log *slog.Logger, bucket meta.Bucket,
-) (orphaned []orphanedRecord, knownLocations map[string]bool) {
+	db *meta.DB, log *slog.Logger, bucket meta.Bucket, physicalSet map[string]struct{},
+) (orphaned []orphanedRecord, knownLocations map[string]bool, incomplete bool) {
 	knownLocations = make(map[string]bool)
 
-	err := db.ForEachObject(bucket.ID, func(obj meta.Object) error {
-		if obj.State != "active" {
-			return nil
-		}
-		knownLocations[obj.LocationRef] = true
-		if !st.ObjectExists(&obj) {
-			orphaned = append(orphaned, orphanedRecord{key: obj.Key, locationRef: obj.LocationRef})
+	decodeFailures, iterErr := db.ScanObjects(bucket.ID, func(obj meta.Object) error {
+		if obj.State == "active" {
+			knownLocations[obj.LocationRef] = true
+			if _, ok := physicalSet[obj.LocationRef]; !ok {
+				orphaned = append(orphaned, orphanedRecord{key: obj.Key, locationRef: obj.LocationRef})
+			}
 		}
 		return nil
 	})
-	if err != nil {
-		log.Warn("recovery: iterate objects", "err", err, "bucket", bucket.Name)
+	if iterErr != nil || decodeFailures > 0 {
+		incomplete = true
+		log.Error("recovery: metadata scan incomplete; skipping orphan file quarantine to prevent data loss",
+			"bucket", bucket.Name, "err", iterErr, "decode_failures", decodeFailures)
 	}
-	return orphaned, knownLocations
+	return orphaned, knownLocations, incomplete
 }
 
 // quarantineMetadata quarantines records whose file is gone. Runs outside the

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"testing"
 	"uuid"
 
@@ -183,5 +184,121 @@ func TestResolveRange(t *testing.T) {
 				t.Fatalf("got (%d, %d, %v), want (%d, %d, nil)", start, n, err, tc.wantStart, tc.wantN)
 			}
 		})
+	}
+}
+
+func TestCopyObject_BeforeCommitRunsBeforeRename(t *testing.T) {
+	svc, db, tok, bkt, dir := setupTestServiceWithDir(t)
+	putForCopy(t, svc, tok, bkt.Name, "src", "payload")
+	objectsDir := filepath.Join(dir, "buckets", bkt.ID, "objects")
+	filesBefore := countFiles(t, objectsDir)
+
+	refused := errors.New("refused pre-rename")
+	id := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID}
+	_, err := svc.CopyObject(context.Background(), tok, bkt.Name, "src", bkt.Name, "dst",
+		objops.CopyOptions{BeforeCommit: func(string) error {
+			// At verification time (pre-rename), no new file exists in objectsDir yet.
+			if got := countFiles(t, objectsDir); got != filesBefore {
+				t.Fatalf("new file appeared in objects/ before BeforeCommit: got %d, want %d", got, filesBefore)
+			}
+			return refused
+		}}, id)
+	if !errors.Is(err, refused) {
+		t.Fatalf("want refused error, got %v", err)
+	}
+	if got := countFiles(t, objectsDir); got != filesBefore {
+		t.Fatalf("refused copy leaked file into objects/: got %d, want %d", got, filesBefore)
+	}
+	if tmpCount := countFiles(t, filepath.Join(dir, "tmp")); tmpCount != 0 {
+		t.Fatalf("refused copy leaked temp file in tmp/: %d", tmpCount)
+	}
+	if _, err := db.GetObjectMeta(bkt.ID, "dst"); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("refused copy committed metadata: %v", err)
+	}
+}
+
+func TestCopyObject_ContextCancellation(t *testing.T) {
+	svc, db, tok, bkt, dir := setupTestServiceWithDir(t)
+	putForCopy(t, svc, tok, bkt.Name, "src", "copy-bytes")
+	objectsDir := filepath.Join(dir, "buckets", bkt.ID, "objects")
+	filesBefore := countFiles(t, objectsDir)
+	id := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID}
+
+	// Early cancellation before copy starts.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.CopyObject(cancelledCtx, tok, bkt.Name, "src", bkt.Name, "dst-early", objops.CopyOptions{}, id); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled CopyObject: want context.Canceled, got %v", err)
+	}
+	if _, err := db.GetObjectMeta(bkt.ID, "dst-early"); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("cancelled CopyObject committed metadata: %v", err)
+	}
+
+	// Cancellation observed before rename aborts without leaving a file or metadata.
+	midCtx, midCancel := context.WithCancel(context.Background())
+	_, err := svc.CopyObject(midCtx, tok, bkt.Name, "src", bkt.Name, "dst-mid", objops.CopyOptions{
+		BeforeCommit: func(string) error {
+			midCancel()
+			return nil
+		},
+	}, id)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-copy cancelled CopyObject: want context.Canceled, got %v", err)
+	}
+	if _, err := db.GetObjectMeta(bkt.ID, "dst-mid"); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("cancelled CopyObject committed metadata: %v", err)
+	}
+	if got := countFiles(t, objectsDir); got != filesBefore {
+		t.Fatalf("cancelled CopyObject leaked file: got %d, want %d", got, filesBefore)
+	}
+	if tmpCount := countFiles(t, filepath.Join(dir, "tmp")); tmpCount != 0 {
+		t.Fatalf("cancelled CopyObject leaked temp file in tmp/: %d", tmpCount)
+	}
+}
+
+func TestCopyObject_ReplaceMetadata(t *testing.T) {
+	svc, db, tok, bkt := setupTestService(t)
+	putForCopy(t, svc, tok, bkt.Name, "src.txt", "hello")
+	id := objops.Identity{TokenID: tok.TokenID, AccountID: tok.AccountID}
+
+	// Replace with explicit ContentType and mixed/poisoned UserMetadata.
+	dst, err := svc.CopyObject(context.Background(), tok, bkt.Name, "src.txt", bkt.Name, "replaced.txt",
+		objops.CopyOptions{
+			ReplaceMetadata: true,
+			ContentType:     "application/json",
+			UserMetadata: map[string]string{
+				"X-Amz-Meta-New": "ok\r\nEvil: 1",
+				"Set-Cookie":     "bad=1",
+			},
+		}, id)
+	if err != nil {
+		t.Fatalf("CopyObject replace: %v", err)
+	}
+	if dst.ContentType != "application/json" {
+		t.Fatalf("ContentType = %q, want application/json", dst.ContentType)
+	}
+	if len(dst.MetadataHeaders) != 1 || dst.MetadataHeaders["x-amz-meta-new"] != "okEvil: 1" {
+		t.Fatalf("MetadataHeaders = %+v", dst.MetadataHeaders)
+	}
+	if _, exists := dst.MetadataHeaders["x-amz-meta-origin"]; exists {
+		t.Fatalf("source metadata leaked into replaced copy: %+v", dst.MetadataHeaders)
+	}
+
+	// Replace with empty ContentType and nil UserMetadata defaults ContentType to
+	// application/octet-stream and clears metadata headers.
+	dst2, err := svc.CopyObject(context.Background(), tok, bkt.Name, "src.txt", bkt.Name, "cleared.bin",
+		objops.CopyOptions{ReplaceMetadata: true}, id)
+	if err != nil {
+		t.Fatalf("CopyObject clear: %v", err)
+	}
+	if dst2.ContentType != "application/octet-stream" {
+		t.Fatalf("default ContentType = %q, want application/octet-stream", dst2.ContentType)
+	}
+	if len(dst2.MetadataHeaders) != 0 {
+		t.Fatalf("expected empty MetadataHeaders, got %+v", dst2.MetadataHeaders)
+	}
+	stored, err := db.GetObjectMeta(bkt.ID, "cleared.bin")
+	if err != nil || stored.ContentType != "application/octet-stream" || len(stored.MetadataHeaders) != 0 {
+		t.Fatalf("stored cleared object mismatch: %+v, err=%v", stored, err)
 	}
 }

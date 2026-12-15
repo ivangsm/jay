@@ -279,6 +279,28 @@ func (db *DB) DeleteBucket(name string) error {
 			}
 		}
 
+		// Check if bucket has active multipart uploads
+		if mpBucket := tx.Bucket(bucketMultipart); mpBucket != nil {
+			var hasActiveUpload bool
+			if err := mpBucket.ForEach(func(k, v []byte) error {
+				var u MultipartUpload
+				if err := jsonv2.Unmarshal(v, &u, jsonx.Wire); err != nil {
+					db.reportDecodeFailure(bucketMultipart, string(k), err)
+					return nil
+				}
+				if u.BucketID == b.ID && (u.State == "initiated" || u.State == "active" || u.State == "completing") {
+					hasActiveUpload = true
+					return errStopScan
+				}
+				return nil
+			}); err != nil && !errors.Is(err, errStopScan) {
+				return err
+			}
+			if hasActiveUpload {
+				return ErrBucketNotEmpty
+			}
+		}
+
 		if err := bk.Delete([]byte(name)); err != nil {
 			return err
 		}
@@ -357,6 +379,7 @@ func (db *DB) RebuildBucketStats(bucketID string) error {
 				// gob envelope and legacy JSON records, and a JSON-only decode
 				// would skip every gob record and rebuild stats as (0,0).
 				if err := decodeObject(v, &obj); err != nil {
+					db.reportDecodeFailure(objectsBucketName(bucketID), string(k), err)
 					return nil // skip corrupt entries
 				}
 				if obj.State != "active" {
