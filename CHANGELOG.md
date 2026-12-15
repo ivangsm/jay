@@ -8,6 +8,43 @@ section here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions are [SemVer](https://semver.org/).
 
+## [1.1.0] - 2026-12-15
+
+### Highlights
+
+- **End-to-end data integrity and durability.** Eliminated silent truncation in the native TCP protocol (`exactReader`, `WritePartVerified`, `io.ErrUnexpectedEOF`, `connReader.broken`), added durable parent-directory `fsync` on writes/restores, atomic `bbolt` backups with `tx.Check()` verification, and deterministic shutdown under a 20s budget with readiness draining.
+- **Hardened S3 & native authentication and authorization.** Unified `EvaluatePolicyDeny` and `PrefixScope` across HTTP and native handlers, prevented presigned `CopyObject` hijacking, added per-request session revalidation on persistent native connections, eliminated cache TOCTOU races, and stopped silently downgrading invalid credentials to anonymous on `public-read` buckets.
+- **High-throughput storage & S3 compatibility.** Moved multipart part tracking to $O(1)$ per-part bbolt keys (`multipart_parts`), batched `DeleteObjects` into a single bbolt transaction, added `encoding-type=url` in `ListObjectsV2`, `x-amz-metadata-directive: REPLACE` in `CopyObject`, `ListParts` pagination, and `x-amz-checksum-*` validation.
+
+### Security
+
+- **Presigned & SigV4 hardening:** Required `x-amz-copy-*`, `x-amz-metadata-directive`, and `X-Jay-*` headers to be signed; enforced S3 `UriEncode` canonical URI rules, multi-value header canonicalization, canonicalized `aws-chunked` trailer signatures, and `X-Forwarded-For` rightmost untrusted IP extraction.
+- **Header & metadata sanitization:** Restricted S3 `x-amz-meta-*` keys/values against CRLF/NUL/control character injection in `api/`, and filtered `UserMetadata` in `objops.PutObject` (requiring `x-amz-meta-` prefix).
+- **Secrets & TLS fail-fast:** Redacted secrets in `config_loader.go`, prevented silent plaintext fallback on partial/invalid TLS config, guarded console `X-Forwarded-Proto` behind `TrustProxyHeaders`, and wrote `jay-config env-to-yaml` outputs with `0600` permissions.
+
+### Added
+
+- **Quarantine lifecycle:** Tracked `QuarantineRef` on quarantined objects with `Inspect`, `Restore` (checksum-verified), and `Purge` operations wired through `Scrubber`.
+- **Rate limiting & DoS bounds:** Added bounded `MaxBuckets` and `Handler.Close()` in `internal/ratelimit`, handshake IP rate limiting and `progressDeadlineReader` in `proto`, 1 MiB `http.MaxBytesReader` caps on admin JSON endpoints, and singleflight `pingDB` coalescing on health probes.
+- **`jay-rekey` safety:** Added `--fail-on-corrupt`, early `MinSigningSecretLen` validation, and automatic verified `.pre-rekey.*.bak` snapshots before re-encrypting tokens.
+
+### Fixed
+
+- **Multipart concurrency & limits:** Added atomic `"completing"` upload state, versioned part paths for concurrent retries, `UploadPartCopy` `501 NotImplemented`, 4 MiB XML completion cap, total `MaxObjectSize` enforcement, `x-amz-checksum-sha256` on `UploadPart`, and optional per-part `ETag` verification in native `CompleteMultipartUpload`.
+- **`proto/client` & `GET` concurrency:** Fixed `WaitGroup` shutdown race, `watchCancel` via `context.AfterFunc`, bounded `connReader.Close()` drain, disabled unsafe retries on `Timeout()`, and added single `ENOENT` retry on concurrent `GET`/overwrite races.
+- **Docker & CLI:** Fixed `Dockerfile` `HEALTHCHECK` for custom `JAY_ADMIN_ADDR` and TLS, bound dev native port `4444` to `127.0.0.1`, added HTTP client timeouts and `url.PathEscape` in `jay-admin`, and aligned `jay-config validate` rules.
+
+### Performance
+
+- Replaced $O(N^2)$ multipart upload JSON rewrites with $O(1)$ `multipart_parts` sub-keys and added a read-only `bbolt.View` fast path to `CleanupExpiredUploads`.
+- Batched `DeleteObjects` metadata deletions into a single bbolt write transaction and eliminated redundant `bufio.Reader` buffering in `VerifyChecksumRateLimitedCtx`.
+
+### Upgrade notes
+
+- **No manual data migration required.** Existing accounts, tokens, buckets, and completed objects in `jay.db` remain compatible.
+- **Native `proto` `UserMetadata`:** `objops.PutObject` now only persists keys prefixed with `x-amz-meta-`. Update native clients (such as `falco` `v1.0.10+`) before upgrading `jay` if they store custom metadata keys.
+- **Proxy headers:** Set `JAY_TRUST_PROXY_HEADERS=true` if serving the web console behind a TLS-terminating reverse proxy or relying on `X-Forwarded-For` rate limiting.
+
 ## [1.0.2] - 2026-12-09
 
 ### Release CI
@@ -427,7 +464,10 @@ the handshake, which carries the token secret, stops travelling in the clear.
 - If you set `JAY_BACKUP_DIR`, rename it to `JAY_METADATA_BACKUP_DIR` at your
   convenience; the old name keeps working.
 
-[Unreleased]: https://github.com/ivangsm/jay/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/ivangsm/jay/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/ivangsm/jay/compare/v1.0.2...v1.1.0
+[1.0.2]: https://github.com/ivangsm/jay/compare/v1.0.1...v1.0.2
+[1.0.1]: https://github.com/ivangsm/jay/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/ivangsm/jay/compare/v0.19.0...v1.0.0
 [0.19.0]: https://github.com/ivangsm/jay/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/ivangsm/jay/compare/v0.17.1...v0.18.0
