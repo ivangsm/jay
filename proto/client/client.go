@@ -357,19 +357,22 @@ func deadline(ctx context.Context, d time.Duration) time.Time {
 // reports as ctx.Err() (see wrapCtx). The returned stop must be called when
 // the operation is over; a context that can never be cancelled costs nothing.
 func watchCancel(ctx context.Context, nc net.Conn) (stop func()) {
-	done := ctx.Done()
-	if done == nil {
+	if ctx.Done() == nil {
 		return func() {}
 	}
-	finished := make(chan struct{})
-	go func() {
-		select {
-		case <-done:
-			_ = nc.SetDeadline(time.Now())
-		case <-finished:
-		}
-	}()
-	return sync.OnceFunc(func() { close(finished) })
+	afterStop := context.AfterFunc(ctx, func() {
+		_ = nc.SetDeadline(time.Now())
+	})
+	return func() {
+		_ = afterStop()
+	}
+}
+
+func isTimeoutError(err error) bool {
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return false
 }
 
 // ctxError is the error an operation reports when its context ended: the
@@ -386,6 +389,9 @@ func wrapCtx(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctxError(ctx)
 	}
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return fmt.Errorf("jay client: %w", context.DeadlineExceeded)
+	}
 	return err
 }
 
@@ -396,24 +402,24 @@ func wrapCtx(ctx context.Context, err error) error {
 func (c *Client) sendAndReadMeta(ctx context.Context, cn *conn, op byte, meta []byte) (status byte, respMeta []byte, dataLen int64, retryable bool, err error) {
 	if err := cn.nc.SetDeadline(deadline(ctx, c.timeouts.op(0))); err != nil {
 		c.dropConn(cn)
-		return 0, nil, 0, true, fmt.Errorf("set deadline: %w", err)
+		return 0, nil, 0, !isTimeoutError(err), fmt.Errorf("set deadline: %w", err)
 	}
 	stop := watchCancel(ctx, cn.nc)
 	defer stop()
 
 	if err := proto.WriteFrame(cn.bw, op, 0, meta, nil, 0); err != nil {
 		c.dropConn(cn)
-		return 0, nil, 0, true, fmt.Errorf("write request: %w", err)
+		return 0, nil, 0, !isTimeoutError(err), fmt.Errorf("write request: %w", err)
 	}
 	if err := cn.bw.Flush(); err != nil {
 		c.dropConn(cn)
-		return 0, nil, 0, true, fmt.Errorf("flush request: %w", err)
+		return 0, nil, 0, !isTimeoutError(err), fmt.Errorf("flush request: %w", err)
 	}
 
 	status, _, metaLen, dataLen, err := proto.ReadHeader(cn.br)
 	if err != nil {
 		c.dropConn(cn)
-		return 0, nil, 0, true, fmt.Errorf("read response header: %w", err)
+		return 0, nil, 0, !isTimeoutError(err), fmt.Errorf("read response header: %w", err)
 	}
 
 	if metaLen > proto.MaxMetaSize {
@@ -452,8 +458,8 @@ func (c *Client) sendWithRetry(ctx context.Context, op byte, meta []byte) (cn *c
 	if ctx.Err() != nil {
 		return nil, 0, nil, 0, ctxError(ctx)
 	}
-	if !pooled || !retryable {
-		return nil, 0, nil, 0, err
+	if !pooled || !retryable || isTimeoutError(err) {
+		return nil, 0, nil, 0, wrapCtx(ctx, err)
 	}
 
 	// The connection is already dropped by sendAndReadMeta; retry on a new one.
@@ -674,6 +680,7 @@ type connReader struct {
 	client *Client
 	remain int64
 	closed bool
+	broken bool
 	ctx    context.Context
 	stop   func()
 }
@@ -687,27 +694,43 @@ func (cr *connReader) Read(p []byte) (int, error) {
 	}
 	n, err := cr.r.Read(p)
 	cr.remain -= int64(n)
+	if errors.Is(err, io.EOF) && cr.remain > 0 {
+		cr.broken = true
+		return n, io.ErrUnexpectedEOF
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
+		cr.broken = true
 		err = wrapCtx(cr.ctx, err)
 	}
 	return n, err
 }
 
+const closeDrainTimeout = 2 * time.Second
+
 // Close returns the connection to the pool after draining whatever the caller
-// did not read. A cancelled context, or a drain that fails, drops the
-// connection instead: its stream position is no longer known.
+// did not read (bounded to proto.MaxDrainSize and closeDrainTimeout while ctx
+// remains active). A broken stream, a cancelled context, an oversized unread
+// tail, or a drain that fails drops the connection instead: its stream
+// position is no longer known or worth waiting for.
 func (cr *connReader) Close() error {
 	if cr.closed {
 		return nil
 	}
 	cr.closed = true
 	cr.stop()
-	if cr.ctx.Err() != nil {
+	if cr.broken || cr.ctx.Err() != nil || cr.remain > proto.MaxDrainSize {
 		cr.client.dropConn(cr.cn)
 		return nil
 	}
 	if cr.remain > 0 {
-		if _, err := io.CopyN(io.Discard, cr.r, cr.remain); err != nil {
+		if err := cr.cn.nc.SetReadDeadline(deadline(cr.ctx, closeDrainTimeout)); err != nil {
+			cr.client.dropConn(cr.cn)
+			return nil
+		}
+		stopDrain := watchCancel(cr.ctx, cr.cn.nc)
+		_, err := io.CopyN(io.Discard, cr.r, cr.remain)
+		stopDrain()
+		if err != nil || cr.ctx.Err() != nil {
 			cr.client.dropConn(cr.cn)
 			return nil
 		}

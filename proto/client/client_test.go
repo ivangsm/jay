@@ -571,7 +571,10 @@ func TestPutObject_UserMetadata(t *testing.T) {
 	if _, err := env.client.PutObject(context.Background(), "meta-bucket", "file.txt",
 		strings.NewReader(content), int64(len(content)),
 		&PutOptions{
-			Metadata: map[string]string{"x-custom-key": "custom-value"},
+			Metadata: map[string]string{
+				"x-amz-meta-custom-key": "custom-value",
+				"x-custom-key":          "filtered-out",
+			},
 		}); err != nil {
 		t.Fatal(err)
 	}
@@ -580,8 +583,11 @@ func TestPutObject_UserMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Metadata["x-custom-key"] != "custom-value" {
+	if info.Metadata["x-amz-meta-custom-key"] != "custom-value" {
 		t.Fatalf("expected metadata value %q, got %v", "custom-value", info.Metadata)
+	}
+	if _, ok := info.Metadata["x-custom-key"]; ok {
+		t.Fatalf("non-x-amz-meta key should be filtered, got %v", info.Metadata)
 	}
 }
 

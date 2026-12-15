@@ -393,7 +393,10 @@ func TestUserMetadata(t *testing.T) {
 
 	_, err := c.PutObject(context.Background(), "metabucket", "file.txt", strings.NewReader("data"), 4,
 		&client.PutOptions{
-			Metadata: map[string]string{"x-custom": "value123"},
+			Metadata: map[string]string{
+				"x-amz-meta-custom": "value123",
+				"x-custom":          "filtered-out",
+			},
 		})
 	if err != nil {
 		t.Fatal(err)
@@ -403,8 +406,11 @@ func TestUserMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Metadata["x-custom"] != "value123" {
+	if info.Metadata["x-amz-meta-custom"] != "value123" {
 		t.Fatalf("metadata: got %v", info.Metadata)
+	}
+	if _, ok := info.Metadata["x-custom"]; ok {
+		t.Fatalf("non-x-amz-meta key should be filtered, got %v", info.Metadata)
 	}
 }
 

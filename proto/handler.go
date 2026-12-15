@@ -1,5 +1,33 @@
 package proto
 
+import (
+	"github.com/ivangsm/jay/auth"
+	"github.com/ivangsm/jay/meta"
+)
+
+// authorizeBucketPolicyDeny evaluates explicit bucket-policy Deny statements for
+// the connection's token, failing closed if the policy JSON is malformed.
+func (h *connHandler) authorizeBucketPolicyDeny(bucket *meta.Bucket, action, objectKey string) error {
+	if bucket == nil || len(bucket.PolicyJSON) == 0 {
+		return nil
+	}
+	policy, err := auth.ParsePolicy(bucket.PolicyJSON)
+	if err != nil {
+		if h.log != nil {
+			h.log.Warn("proto: malformed bucket policy, failing closed", "bucket", bucket.Name, "err", err)
+		}
+		return auth.ErrAccessDenied
+	}
+	tokenID := ""
+	if h.token != nil {
+		tokenID = h.token.TokenID
+	}
+	if auth.EvaluatePolicyDeny(policy, tokenID, action, objectKey, h.sourceIP) {
+		return auth.ErrAccessDenied
+	}
+	return nil
+}
+
 func (h *connHandler) dispatch(req *request) error {
 	switch req.op {
 	case OpCreateBucket:

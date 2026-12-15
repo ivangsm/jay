@@ -3,6 +3,7 @@ package proto
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -36,11 +37,18 @@ func mapObjopsStatus(err error) (status byte, msg, code string, handled bool) {
 // readable state for the next request.
 func (h *connHandler) handlePutObject(req *request) error {
 	bucket, key, contentType, metadata, skipETag, err := DecodePutObjectRequest(req.meta)
-	if err != nil {
+	if err != nil || key == "" {
 		if derr := drainData(req); derr != nil {
 			return derr
 		}
 		return h.writeError(StatusBadRequest, req.streamID, "invalid request", "InvalidArgument")
+	}
+
+	if req.dataLen > 0 && req.data == nil {
+		if derr := drainData(req); derr != nil {
+			return derr
+		}
+		return h.writeError(StatusBadRequest, req.streamID, "truncated request body", "IncompleteBody")
 	}
 
 	// objops.PutObject authorizes before it reads a byte and never drains
@@ -58,11 +66,21 @@ func (h *connHandler) handlePutObject(req *request) error {
 		if derr := drainData(req); derr != nil {
 			return derr
 		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return h.writeError(StatusBadRequest, req.streamID, "truncated request body", "IncompleteBody")
+		}
 		if status, m, code, ok := mapObjopsStatus(err); ok {
 			return h.writeError(status, req.streamID, m, code)
 		}
 		h.log.Error("put object", "err", err, "bucket", bucket, "key", key)
 		return h.writeError(StatusInternal, req.streamID, "failed to store object", "InternalError")
+	}
+
+	if req.dataLen > 0 && req.body != nil && req.body.N > 0 {
+		if derr := drainData(req); derr != nil {
+			return derr
+		}
+		return h.writeError(StatusBadRequest, req.streamID, "truncated request body", "IncompleteBody")
 	}
 
 	if h.metrics != nil {
@@ -81,7 +99,7 @@ func (h *connHandler) handlePutObject(req *request) error {
 // kernel space.
 func (h *connHandler) handleGetObject(req *request) error {
 	bucket, key, err := DecodeBucketKey(req.meta)
-	if err != nil {
+	if err != nil || key == "" {
 		return h.writeError(StatusBadRequest, req.streamID, "invalid request", "InvalidArgument")
 	}
 
@@ -95,8 +113,25 @@ func (h *connHandler) handleGetObject(req *request) error {
 
 	f, err := h.objops.OpenObjectFile(obj)
 	if err != nil {
-		h.log.Error("read object", "err", err, "location", obj.LocationRef)
-		return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
+		if errors.Is(err, os.ErrNotExist) {
+			// Object may have been overwritten between HeadObject and OpenObjectFile;
+			// re-resolve metadata once before reporting NoSuchKey.
+			obj, err = h.objops.HeadObject(context.TODO(), h.token, bucket, key, h.identity(meta.ActionObjectGet))
+			if err != nil {
+				if status, m, code, ok := mapObjopsStatus(err); ok {
+					return h.writeError(status, req.streamID, m, code)
+				}
+				return h.writeError(StatusInternal, req.streamID, "internal error", "InternalError")
+			}
+			f, err = h.objops.OpenObjectFile(obj)
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return h.writeError(StatusNotFound, req.streamID, "object not found", "NoSuchKey")
+			}
+			h.log.Error("read object", "err", err, "location", obj.LocationRef)
+			return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
+		}
 	}
 	defer func() { _ = f.Close() }()
 
@@ -113,46 +148,68 @@ func (h *connHandler) handleGetObject(req *request) error {
 
 	if h.metrics != nil {
 		h.metrics.GetObjectTotal.Add(1)
-		h.metrics.BytesDownloaded.Add(obj.SizeBytes)
 	}
 
-	return h.writeResponseStreaming(StatusOK, req.streamID, resp, f, obj.SizeBytes)
+	written, writeErr := h.writeResponseStreaming(StatusOK, req.streamID, resp, f, obj.SizeBytes)
+	if h.metrics != nil && written > 0 {
+		h.metrics.BytesDownloaded.Add(written)
+	}
+	return writeErr
 }
 
 // writeResponseStreaming writes the frame header + meta through the buffered
 // writer, flushes, then copies the file body straight to the raw net.Conn so
 // (*net.TCPConn).ReadFrom can delegate to sendfile(2).
-func (h *connHandler) writeResponseStreaming(status byte, streamID uint32, meta []byte, file *os.File, dataLen int64) error {
-	// Arm a size-scaled write deadline so a client that stops reading cannot
-	// pin this goroutine in io.Copy below. Cleared after the final flush in
-	// handleOneRequest.
-	deadline, err := h.armWriteDeadlineAt(int64(len(meta)) + dataLen)
-	if err != nil {
-		return err
+func (h *connHandler) writeResponseStreaming(status byte, streamID uint32, meta []byte, file *os.File, dataLen int64) (int64, error) {
+	// Arm a bounded write deadline for the frame header and metadata; body
+	// chunks below extend it on progress so active large transfers are not
+	// cut off while stalled clients time out in minDataWriteTimeout. Cleared
+	// after the final flush in handleOneRequest.
+	if err := h.conn.SetWriteDeadline(time.Now().Add(minDataWriteTimeout)); err != nil {
+		return 0, err
 	}
 	if err := WriteHeader(h.bw, status, streamID, uint32(len(meta)), dataLen); err != nil {
-		return err
+		return 0, err
 	}
 	if len(meta) > 0 {
 		if _, err := h.bw.Write(meta); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if err := h.bw.Flush(); err != nil {
-		return err
+		return 0, err
 	}
 	if dataLen <= 0 || file == nil {
-		return nil
+		return 0, nil
 	}
 	// Exactly dataLen bytes, never "until EOF": the header already promised
 	// that count, so a file shorter than its metadata claims must fail the
 	// request instead of leaving the stream one short frame out of alignment.
 	// io.CopyN wraps the file in an io.LimitedReader, which
 	// (*net.TCPConn).ReadFrom unwraps, so sendfile(2) still applies — for a
-	// whole object and for a range alike.
+	// whole object, for a range, and per progress chunk alike.
+	var written int64
 	if !h.throughput.Enabled() {
-		_, err := io.CopyN(h.conn, file, dataLen)
-		return err
+		for remaining := dataLen; remaining > 0; {
+			n := min(remaining, unthrottledWriteChunk)
+			if err := h.conn.SetWriteDeadline(time.Now().Add(minDataWriteTimeout)); err != nil {
+				return written, err
+			}
+			copied, err := io.CopyN(h.conn, file, n)
+			written += copied
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					if h.log != nil {
+						h.log.Error("proto: stored file shorter than metadata size",
+							"expected", dataLen, "remaining", remaining, "stream_id", streamID)
+					}
+					return written, fmt.Errorf("stored file truncated: %w", io.ErrUnexpectedEOF)
+				}
+				return written, err
+			}
+			remaining -= n
+		}
+		return written, nil
 	}
 	// Under a throughput cap the body goes out in pieces, each paid for
 	// before it is sent. Every piece is still an io.CopyN from the file, so
@@ -160,22 +217,41 @@ func (h *connHandler) writeResponseStreaming(status byte, streamID uint32, meta 
 	// zero-copy path.
 	for remaining := dataLen; remaining > 0; {
 		n := min(remaining, throttledWriteChunk)
-		if err := h.waitBytes(int(n), &deadline, h.conn.SetWriteDeadline); err != nil {
-			return err
+		deadline := time.Now().Add(minDataWriteTimeout)
+		if err := h.conn.SetWriteDeadline(deadline); err != nil {
+			return written, err
 		}
-		if _, err := io.CopyN(h.conn, file, n); err != nil {
-			return err
+		if err := h.waitBytes(int(n), &deadline, h.conn.SetWriteDeadline); err != nil {
+			return written, err
+		}
+		copied, err := io.CopyN(h.conn, file, n)
+		written += copied
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if h.log != nil {
+					h.log.Error("proto: stored file shorter than metadata size",
+						"expected", dataLen, "remaining", remaining, "stream_id", streamID)
+				}
+				return written, fmt.Errorf("stored file truncated: %w", io.ErrUnexpectedEOF)
+			}
+			return written, err
 		}
 		remaining -= n
 	}
-	return nil
+	return written, nil
 }
 
-// throttledWriteChunk is the piece of a response body paid for at a time
-// under a throughput cap. Big enough that a sendfile(2) per piece is cheap,
-// small enough that a capped token's download advances in steps a person
-// would call smooth.
-const throttledWriteChunk = 256 << 10
+const (
+	// unthrottledWriteChunk bounds each sendfile(2) chunk so write deadlines are
+	// refreshed by progress on multi-gigabyte responses without losing zero-copy.
+	unthrottledWriteChunk = 1 << 20
+
+	// throttledWriteChunk is the piece of a response body paid for at a time
+	// under a throughput cap. Big enough that a sendfile(2) per piece is cheap,
+	// small enough that a capped token's download advances in steps a person
+	// would call smooth.
+	throttledWriteChunk = 256 << 10
+)
 
 // handleGetObjectRange is GetObject for a byte range. The response metadata is
 // the same ObjectInfo as GetObject — size is the WHOLE object's — and the
@@ -188,7 +264,7 @@ const throttledWriteChunk = 256 << 10
 // still applies to the sliced copy.
 func (h *connHandler) handleGetObjectRange(req *request) error {
 	bucket, key, offset, length, err := DecodeGetObjectRangeRequest(req.meta)
-	if err != nil {
+	if err != nil || key == "" {
 		return h.writeError(StatusBadRequest, req.streamID, "invalid request", "InvalidArgument")
 	}
 
@@ -208,8 +284,28 @@ func (h *connHandler) handleGetObjectRange(req *request) error {
 
 	f, err := h.objops.OpenObjectRange(obj, start)
 	if err != nil {
-		h.log.Error("read object range", "err", err, "location", obj.LocationRef, "offset", start)
-		return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
+		if errors.Is(err, os.ErrNotExist) {
+			obj, err = h.objops.HeadObject(context.TODO(), h.token, bucket, key, h.identity(meta.ActionObjectGet))
+			if err != nil {
+				if status, m, code, ok := mapObjopsStatus(err); ok {
+					return h.writeError(status, req.streamID, m, code)
+				}
+				return h.writeError(StatusInternal, req.streamID, "internal error", "InternalError")
+			}
+			start, n, err = objops.ResolveRange(offset, length, obj.SizeBytes)
+			if err != nil {
+				status, m, code, _ := mapObjopsStatus(err)
+				return h.writeError(status, req.streamID, m, code)
+			}
+			f, err = h.objops.OpenObjectRange(obj, start)
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return h.writeError(StatusNotFound, req.streamID, "object not found", "NoSuchKey")
+			}
+			h.log.Error("read object range", "err", err, "location", obj.LocationRef, "offset", start)
+			return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
+		}
 	}
 	defer func() { _ = f.Close() }()
 
@@ -226,10 +322,13 @@ func (h *connHandler) handleGetObjectRange(req *request) error {
 
 	if h.metrics != nil {
 		h.metrics.GetObjectTotal.Add(1)
-		h.metrics.BytesDownloaded.Add(n)
 	}
 
-	return h.writeResponseStreaming(StatusOK, req.streamID, resp, f, n)
+	written, writeErr := h.writeResponseStreaming(StatusOK, req.streamID, resp, f, n)
+	if h.metrics != nil && written > 0 {
+		h.metrics.BytesDownloaded.Add(written)
+	}
+	return writeErr
 }
 
 // handleCopyObject is a server-side copy through objops.CopyObject, which
@@ -238,7 +337,7 @@ func (h *connHandler) handleGetObjectRange(req *request) error {
 // has no resource field — so the message does.
 func (h *connHandler) handleCopyObject(req *request) error {
 	srcBucket, srcKey, dstBucket, dstKey, err := DecodeCopyObjectRequest(req.meta)
-	if err != nil {
+	if err != nil || srcKey == "" || dstKey == "" {
 		return h.writeError(StatusBadRequest, req.streamID, "invalid request", "InvalidArgument")
 	}
 
@@ -269,7 +368,7 @@ func (h *connHandler) handleCopyObject(req *request) error {
 // handleHeadObject returns object metadata only. No body frame.
 func (h *connHandler) handleHeadObject(req *request) error {
 	bucket, key, err := DecodeBucketKey(req.meta)
-	if err != nil {
+	if err != nil || key == "" {
 		return h.writeError(StatusBadRequest, req.streamID, "invalid request", "InvalidArgument")
 	}
 
@@ -279,6 +378,10 @@ func (h *connHandler) handleHeadObject(req *request) error {
 			return h.writeError(status, req.streamID, m, code)
 		}
 		return h.writeError(StatusInternal, req.streamID, "internal error", "InternalError")
+	}
+
+	if h.metrics != nil {
+		h.metrics.HeadObjectTotal.Add(1)
 	}
 
 	resp, encErr := EncodeObjectInfo(
@@ -292,10 +395,6 @@ func (h *connHandler) handleHeadObject(req *request) error {
 		return h.writeError(StatusInternal, req.streamID, "failed to encode response", "InternalError")
 	}
 
-	if h.metrics != nil {
-		h.metrics.HeadObjectTotal.Add(1)
-	}
-
 	return h.writeResponseCombined(StatusOK, req.streamID, resp)
 }
 
@@ -305,7 +404,7 @@ func (h *connHandler) handleHeadObject(req *request) error {
 // bucket-not-found / internal branches.
 func (h *connHandler) handleDeleteObject(req *request) error {
 	bucket, key, err := DecodeBucketKey(req.meta)
-	if err != nil {
+	if err != nil || key == "" {
 		return h.writeError(StatusBadRequest, req.streamID, "invalid request", "InvalidArgument")
 	}
 

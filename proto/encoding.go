@@ -670,23 +670,65 @@ func DecodeUploadPartRequest(data []byte) (bucket, key, uploadID string, partNum
 
 // EncodeCompleteMultipartRequest encodes a CompleteMultipartUpload request.
 func EncodeCompleteMultipartRequest(bucket, key, uploadID string, partNumbers []int) ([]byte, error) {
+	return EncodeCompleteMultipartRequestWithETags(bucket, key, uploadID, partNumbers, nil)
+}
+
+// EncodeCompleteMultipartRequestWithETags encodes a CompleteMultipartUpload
+// request with optional per-part ETags. When partETags is nil or all entries
+// are empty, the wire format matches EncodeCompleteMultipartRequest for
+// backward compatibility with servers that predate per-part ETag verification.
+func EncodeCompleteMultipartRequestWithETags(bucket, key, uploadID string, partNumbers []int, partETags []string) ([]byte, error) {
+	hasETags := false
+	for _, et := range partETags {
+		if et != "" {
+			hasETags = true
+			break
+		}
+	}
+	if hasETags && len(partETags) != len(partNumbers) {
+		return nil, fmt.Errorf("proto: partETags count %d does not match partNumbers count %d", len(partETags), len(partNumbers))
+	}
+
 	n := 6 + len(bucket) + len(key) + 2 + len(uploadID) + 2 + 4*len(partNumbers)
+	if hasETags {
+		n += 2
+		for _, et := range partETags {
+			n += 2 + len(et)
+		}
+	}
 	e := NewEncoder(make([]byte, n))
 	e.String(bucket)
 	e.String(key)
 	e.String(uploadID)
 	e.Ints(partNumbers)
+	if hasETags {
+		e.Strings(partETags)
+	}
 	return e.Bytes(), e.Err()
 }
 
 // DecodeCompleteMultipartRequest decodes a CompleteMultipartUpload request.
 func DecodeCompleteMultipartRequest(data []byte) (bucket, key, uploadID string, partNumbers []int, err error) {
+	bucket, key, uploadID, partNumbers, _, err = DecodeCompleteMultipartRequestWithETags(data)
+	return bucket, key, uploadID, partNumbers, err
+}
+
+// DecodeCompleteMultipartRequestWithETags decodes a CompleteMultipartUpload
+// request, reading optional trailing per-part ETags only when bytes remain in
+// the frame.
+func DecodeCompleteMultipartRequestWithETags(data []byte) (bucket, key, uploadID string, partNumbers []int, partETags []string, err error) {
 	d := NewDecoder(data)
 	bucket = d.String()
 	key = d.String()
 	uploadID = d.String()
 	partNumbers = d.Ints()
-	return bucket, key, uploadID, partNumbers, d.Err()
+	if d.HasMore() {
+		partETags = d.Strings()
+		if d.Err() == nil && len(partETags) != len(partNumbers) {
+			return "", "", "", nil, nil, fmt.Errorf("proto: partETags count %d does not match partNumbers count %d", len(partETags), len(partNumbers))
+		}
+	}
+	return bucket, key, uploadID, partNumbers, partETags, d.Err()
 }
 
 // EncodeBucketKeyUpload encodes a bucket+key+uploadID triple (for abort/list parts).

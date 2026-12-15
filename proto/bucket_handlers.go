@@ -23,6 +23,9 @@ func (h *connHandler) handleCreateBucket(req *request) error {
 	if err := h.auth.Authorize(h.token, meta.ActionBucketWriteMeta, bucket, ""); err != nil {
 		return h.writeError(StatusForbidden, req.streamID, "access denied", "AccessDenied")
 	}
+	if len(h.token.PrefixScope) > 0 {
+		return h.writeError(StatusForbidden, req.streamID, "access denied", "AccessDenied")
+	}
 
 	if !meta.ValidBucketName(bucket) {
 		return h.writeError(StatusBadRequest, req.streamID, "invalid bucket name", "InvalidBucketName")
@@ -48,6 +51,10 @@ func (h *connHandler) handleCreateBucket(req *request) error {
 		h.log.Error("ensure bucket dir", "err", err, "bucket", b.Name)
 	}
 
+	if h.metrics != nil {
+		h.metrics.CreateBucketTotal.Add(1)
+	}
+
 	resp, encErr := EncodeBucketInfo(b.ID, b.Name, b.CreatedAt.Format(time.RFC3339), b.Visibility)
 	return h.writeEncoded(StatusOK, req.streamID, resp, encErr)
 }
@@ -59,6 +66,9 @@ func (h *connHandler) handleDeleteBucket(req *request) error {
 	}
 
 	if err := h.auth.Authorize(h.token, meta.ActionBucketWriteMeta, bucket, ""); err != nil {
+		return h.writeError(StatusForbidden, req.streamID, "access denied", "AccessDenied")
+	}
+	if len(h.token.PrefixScope) > 0 {
 		return h.writeError(StatusForbidden, req.streamID, "access denied", "AccessDenied")
 	}
 
@@ -86,6 +96,11 @@ func (h *connHandler) handleDeleteBucket(req *request) error {
 	if err := h.store.RemoveBucketDir(bkt.ID); err != nil {
 		h.log.Error("remove bucket dir", "err", err, "bucket", bucket)
 	}
+
+	if h.metrics != nil {
+		h.metrics.DeleteBucketTotal.Add(1)
+	}
+
 	return h.writeResponse(StatusOK, req.streamID, nil, nil, 0)
 }
 

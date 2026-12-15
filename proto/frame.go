@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // WriteHeader writes the 17-byte frame header to w.
@@ -40,6 +41,9 @@ func ReadHeader(r io.Reader) (opOrStatus byte, streamID uint32, metaLen uint32, 
 // WriteHandshake writes the client handshake to w.
 func WriteHandshake(w io.Writer, credentials string) error {
 	creds := []byte(credentials)
+	if len(creds) == 0 || len(creds) > math.MaxUint16 {
+		return fmt.Errorf("%w: invalid credential length %d", ErrHandshakeCredentials, len(creds))
+	}
 	var buf [HandshakeSize]byte
 	binary.BigEndian.PutUint32(buf[0:4], Magic)
 	buf[4] = Version
@@ -124,6 +128,9 @@ func ReadHandshakeResponse(r io.Reader) (status byte, err error) {
 // WriteFrame writes a complete frame (header + metadata + data).
 // If data is nil, dataLen must be 0.
 func WriteFrame(w io.Writer, opOrStatus byte, streamID uint32, meta []byte, data io.Reader, dataLen int64) error {
+	if dataLen > 0 && data == nil {
+		return errors.New("data reader must not be nil when data length is positive")
+	}
 	if err := WriteHeader(w, opOrStatus, streamID, uint32(len(meta)), dataLen); err != nil {
 		return err
 	}

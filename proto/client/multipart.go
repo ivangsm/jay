@@ -72,11 +72,25 @@ func (c *Client) UploadPart(ctx context.Context, bucket, key, uploadID string, p
 // CompleteMultipartUpload finalises a multipart upload.
 func (c *Client) CompleteMultipartUpload(ctx context.Context, bucket, key, uploadID string, parts []CompletePart) (*PutResult, error) {
 	partNumbers := make([]int, len(parts))
+	partETags := make([]string, len(parts))
+	hasETag := false
 	for i, p := range parts {
 		partNumbers[i] = p.PartNumber
+		if p.ETag != "" {
+			partETags[i] = p.ETag
+			hasETag = true
+		}
 	}
 
-	meta, err := proto.EncodeCompleteMultipartRequest(bucket, key, uploadID, partNumbers)
+	var (
+		meta []byte
+		err  error
+	)
+	if hasETag {
+		meta, err = proto.EncodeCompleteMultipartRequestWithETags(bucket, key, uploadID, partNumbers, partETags)
+	} else {
+		meta, err = proto.EncodeCompleteMultipartRequest(bucket, key, uploadID, partNumbers)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
 	}

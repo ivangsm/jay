@@ -27,6 +27,7 @@ import (
 const (
 	defaultMaxConns     = 1000
 	handshakeTimeout    = 10 * time.Second
+	metaReadTimeout     = 10 * time.Second
 	idleTimeout         = 60 * time.Second
 	minDataReadTimeout  = 30 * time.Second
 	dataReadBytesPerSec = 1 << 20 // 1 MB/s minimum expected throughput
@@ -89,12 +90,17 @@ type Server struct {
 	conns        map[net.Conn]struct{}
 	closing      bool
 	shutdownOnce sync.Once
+	acceptDone   chan struct{}
 
-	limiter *ratelimit.Limiter
+	limiter   *ratelimit.Limiter
+	ipLimiter *ratelimit.Limiter
 
 	// throughput caps body bytes per second per token; nil means no cap. See
 	// SetTokenBytesPerSec.
 	throughput *ratelimit.Throughput
+
+	metaReadTimeoutOverride time.Duration
+	dataReadTimeoutOverride time.Duration
 
 	// waitCtx is what a throttled body waits under. It is cancelled when
 	// Shutdown gives up on in-flight requests, so a connection force-closed
@@ -116,6 +122,9 @@ type Server struct {
 // the S3 API applied it.
 func NewServer(db *meta.DB, st *store.Store, au *auth.Auth, log *slog.Logger, metrics *maintenance.Metrics, rateLimit float64, rateBurst int) *Server {
 	waitCtx, cancelWait := context.WithCancel(context.Background())
+	if db != nil && au != nil {
+		db.SetTokenInvalidateHook(au.InvalidateToken)
+	}
 	return &Server{
 		db:        db,
 		store:     st,
@@ -131,9 +140,23 @@ func NewServer(db *meta.DB, st *store.Store, au *auth.Auth, log *slog.Logger, me
 			Rate:  rateLimit,
 			Burst: rateBurst,
 		}),
+		ipLimiter: ratelimit.New(ratelimit.Config{
+			Rate:  rateLimit,
+			Burst: rateBurst,
+		}),
 		waitCtx:    waitCtx,
 		cancelWait: cancelWait,
 	}
+}
+
+// SetIPRateLimit overrides the per-IP handshake rate limiter. Must be called
+// before ListenAndServe.
+func (s *Server) SetIPRateLimit(rate float64, burst int) {
+	s.ipLimiter.Stop()
+	s.ipLimiter = ratelimit.New(ratelimit.Config{
+		Rate:  rate,
+		Burst: burst,
+	})
 }
 
 // SetMaxObjectSize caps the size of a single PutObject/UploadPart body.
@@ -207,6 +230,7 @@ func (s *Server) ListenAndServe(addr string) (func() error, error) {
 		"tls", s.tlsConfig != nil,
 		"max_conns", s.maxConns, "token_bytes_per_sec", s.throughput.BytesPerSec())
 
+	s.acceptDone = make(chan struct{})
 	go s.acceptLoop()
 
 	return s.Shutdown, nil
@@ -221,8 +245,13 @@ func (s *Server) ListenAndServe(addr string) (func() error, error) {
 func (s *Server) Shutdown() error {
 	s.shutdownOnce.Do(func() {
 		close(s.quit)
-		if err := s.listener.Close(); err != nil {
-			s.log.Debug("close listener", "err", err)
+		if s.listener != nil {
+			if err := s.listener.Close(); err != nil {
+				s.log.Debug("close listener", "err", err)
+			}
+		}
+		if s.acceptDone != nil {
+			<-s.acceptDone
 		}
 
 		done := make(chan struct{})
@@ -246,6 +275,7 @@ func (s *Server) Shutdown() error {
 
 		s.cancelWait()
 		s.limiter.Stop()
+		s.ipLimiter.Stop()
 	})
 	return nil
 }
@@ -270,6 +300,9 @@ func (s *Server) untrackConn(c net.Conn) {
 }
 
 func (s *Server) acceptLoop() {
+	if s.acceptDone != nil {
+		defer close(s.acceptDone)
+	}
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
@@ -411,6 +444,29 @@ func (s *Server) handleConn(nc net.Conn) {
 	br := bufio.NewReaderSize(nc, 64*1024)
 	bw := bufio.NewWriterSize(nc, 64*1024)
 
+	// Derive a source IP from RemoteAddr. The native protocol has no proxy
+	// headers — whatever connects to :4012 IS the client, full stop. No
+	// TrustProxyHeaders knob applies here.
+	sourceIP := ""
+	limiterIP := ""
+	if nc.RemoteAddr() != nil {
+		addrStr := nc.RemoteAddr().String()
+		if host, _, splitErr := net.SplitHostPort(addrStr); splitErr == nil {
+			sourceIP = host
+			limiterIP = host
+		} else {
+			limiterIP = addrStr
+		}
+	}
+
+	if s.ipLimiter.Enabled() && !s.ipLimiter.Allow("ip:"+limiterIP) {
+		s.metrics.RecordNativeConnectionRejected()
+		_ = nc.SetDeadline(time.Now().Add(busyRejectTimeout))
+		_ = WriteHandshakeResponse(bw, HandshakeServerBusy)
+		_ = bw.Flush()
+		return
+	}
+
 	// Handshake deadline
 	if err := nc.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 		s.log.Debug("set handshake deadline", "err", err, "remote", nc.RemoteAddr())
@@ -453,30 +509,24 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 
-	// Derive a source IP from RemoteAddr. The native protocol has no proxy
-	// headers — whatever connects to :4012 IS the client, full stop. No
-	// TrustProxyHeaders knob applies here.
-	sourceIP := ""
-	if host, _, splitErr := net.SplitHostPort(nc.RemoteAddr().String()); splitErr == nil {
-		sourceIP = host
-	}
-
 	limitKey := token.TokenID
 
 	h := &connHandler{
-		db:       s.db,
-		store:    s.store,
-		auth:     s.auth,
-		objops:   s.objops,
-		log:      s.log,
-		metrics:  s.metrics,
-		token:    token,
-		conn:     nc,
-		br:       br,
-		bw:       bw,
-		sourceIP: sourceIP,
-		limiter:  s.limiter,
-		limitKey: limitKey,
+		db:              s.db,
+		store:           s.store,
+		auth:            s.auth,
+		objops:          s.objops,
+		log:             s.log,
+		metrics:         s.metrics,
+		token:           token,
+		conn:            nc,
+		br:              br,
+		bw:              bw,
+		sourceIP:        sourceIP,
+		limiter:         s.limiter,
+		limitKey:        limitKey,
+		metaReadTimeout: s.metaReadTimeoutOverride,
+		dataReadTimeout: s.dataReadTimeoutOverride,
 
 		throughput: s.throughput,
 		waitCtx:    s.waitCtx,
@@ -525,6 +575,41 @@ type connHandler struct {
 
 	throughput *ratelimit.Throughput
 	waitCtx    context.Context
+
+	metaReadTimeout time.Duration
+	dataReadTimeout time.Duration
+}
+
+func (h *connHandler) metaTimeout() time.Duration {
+	if h.metaReadTimeout > 0 {
+		return h.metaReadTimeout
+	}
+	return metaReadTimeout
+}
+
+func (h *connHandler) dataReadStep() time.Duration {
+	if h.dataReadTimeout > 0 {
+		return h.dataReadTimeout
+	}
+	return minDataReadTimeout
+}
+
+// revalidateSession re-checks token status/expiry and account active status
+// on every request over a persistent connection so token revocation or account
+// suspension takes effect immediately instead of trusting the initial handshake.
+func (h *connHandler) revalidateSession() error {
+	if h.auth == nil || h.token == nil {
+		return auth.ErrAccessDenied
+	}
+	tok, err := h.auth.GetTokenCached(h.token.TokenID)
+	if err != nil {
+		return err
+	}
+	if err := h.auth.CheckAccountActive(tok.AccountID); err != nil {
+		return err
+	}
+	h.token = tok
+	return nil
 }
 
 // authorizeBucketAccess is the cross-account gate of the native protocol: the
@@ -535,9 +620,13 @@ type connHandler struct {
 // a bucket here without going through objops — list, multipart, and the bucket
 // metadata operations — calls it directly. A token whose account does not own
 // the bucket is refused unless the bucket says otherwise (public-read for
-// reads, or an explicit allow statement in its policy).
+// reads, or an explicit allow statement in its policy). Explicit Deny statements
+// in the bucket policy always override.
 func (h *connHandler) authorizeBucketAccess(bucket *meta.Bucket, action, objectKey string) error {
-	return auth.AuthorizeBucketAccess(h.token, bucket, action, objectKey, h.sourceIP)
+	if err := auth.AuthorizeBucketAccess(h.token, bucket, action, objectKey, h.sourceIP); err != nil {
+		return err
+	}
+	return h.authorizeBucketPolicyDeny(bucket, action, objectKey)
 }
 
 // identity builds an objops.Identity for the given action. Called once per
@@ -581,16 +670,14 @@ func (h *connHandler) handleOneRequest() (err error) {
 		return h.rejectRateLimited(streamID, metaLen, dataLen)
 	}
 
-	// Clear the idle deadline now that we have a request header.
-	if err := h.conn.SetReadDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("clear idle deadline: %w", err)
-	}
-
-	// Read metadata payload.
+	// Read metadata payload under a bounded deadline to prevent slowloris.
 	var metaPayload []byte
 	if metaLen > 0 {
 		if metaLen > MaxMetaSize {
 			return fmt.Errorf("metadata too large: %d", metaLen)
+		}
+		if err := h.conn.SetReadDeadline(time.Now().Add(h.metaTimeout())); err != nil {
+			return fmt.Errorf("set meta read deadline: %w", err)
 		}
 		metaPayload = make([]byte, metaLen)
 		if _, err := io.ReadFull(h.br, metaPayload); err != nil {
@@ -602,15 +689,19 @@ func (h *connHandler) handleOneRequest() (err error) {
 	var body *io.LimitedReader
 	var dataReader io.Reader
 	if dataLen > 0 {
-		timeout := max(time.Duration(dataLen/dataReadBytesPerSec+1)*time.Second, minDataReadTimeout)
-		readDeadline := time.Now().Add(timeout)
-		if err := h.conn.SetReadDeadline(readDeadline); err != nil {
+		pdr, err := newProgressDeadlineReader(h.br, h.conn, h.dataReadStep())
+		if err != nil {
 			return fmt.Errorf("set data read deadline: %w", err)
 		}
-		body = &io.LimitedReader{R: h.br, N: dataLen}
-		dataReader = body
+		body = &io.LimitedReader{R: pdr, N: dataLen}
+		dataReader = &exactReader{lr: body}
 		if h.throughput.Enabled() {
-			dataReader = &throttledReader{r: body, h: h, deadline: readDeadline}
+			dataReader = &throttledReader{r: dataReader, h: h, pdr: pdr, deadline: pdr.deadline}
+		}
+	} else {
+		// Clear the idle/meta deadline now that the frame header + meta are read.
+		if err := h.conn.SetReadDeadline(time.Time{}); err != nil {
+			return fmt.Errorf("clear idle deadline: %w", err)
 		}
 	}
 
@@ -623,12 +714,30 @@ func (h *connHandler) handleOneRequest() (err error) {
 		dataLen:  dataLen,
 	}
 
-	dispatchStart := time.Now()
-	if err := h.dispatch(req); err != nil {
-		h.metrics.ObserveRequestDuration("native", nativeOpLabel(op), time.Since(dispatchStart))
-		return err
+	if h.db != nil && h.auth != nil {
+		if authErr := h.revalidateSession(); authErr != nil {
+			if derr := drainData(req); derr != nil {
+				return derr
+			}
+			if h.metrics != nil {
+				h.metrics.AuthFailures.Add(1)
+			}
+			if werr := h.writeError(StatusForbidden, streamID, "access denied", "AccessDenied"); werr != nil {
+				return werr
+			}
+			goto finish
+		}
 	}
-	h.metrics.ObserveRequestDuration("native", nativeOpLabel(op), time.Since(dispatchStart))
+
+	{
+		dispatchStart := time.Now()
+		if err := h.dispatch(req); err != nil {
+			h.metrics.ObserveRequestDuration("native", nativeOpLabel(op), time.Since(dispatchStart))
+			return err
+		}
+		h.metrics.ObserveRequestDuration("native", nativeOpLabel(op), time.Since(dispatchStart))
+	}
+finish:
 	// Whatever the handler left of the body goes the way drainData says, so
 	// the next header is read from a frame boundary. The handlers that
 	// refuse a body drain it themselves; this also covers a body sent with
@@ -703,7 +812,11 @@ func (h *connHandler) rejectRateLimited(streamID uint32, metaLen uint32, dataLen
 	// MaxMetaSize + RateLimitDrainSize.
 	keep := dataLen <= RateLimitDrainSize
 	if keep {
-		if _, err := io.CopyN(io.Discard, h.br, int64(metaLen)+dataLen); err != nil {
+		pdr, derr := newProgressDeadlineReader(h.br, h.conn, h.dataReadStep())
+		if derr != nil {
+			return derr
+		}
+		if _, err := io.CopyN(io.Discard, pdr, int64(metaLen)+dataLen); err != nil {
 			return err
 		}
 	}
@@ -720,6 +833,65 @@ func (h *connHandler) rejectRateLimited(streamID uint32, metaLen uint32, dataLen
 	return h.conn.SetWriteDeadline(time.Time{})
 }
 
+// exactReader wraps an *io.LimitedReader and reports io.ErrUnexpectedEOF if
+// the underlying stream hits io.EOF before all N declared bytes are read.
+type exactReader struct {
+	lr *io.LimitedReader
+}
+
+func (e *exactReader) Read(p []byte) (int, error) {
+	n, err := e.lr.Read(p)
+	if errors.Is(err, io.EOF) && e.lr.N > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// progressDeadlineReader extends the socket read deadline whenever a Read
+// makes forward progress, so slow-but-active large transfers are not cut off
+// while stalled peers still time out within step.
+type progressDeadlineReader struct {
+	r           io.Reader
+	conn        net.Conn
+	step        time.Duration
+	lastRefresh time.Time
+	deadline    time.Time
+}
+
+func newProgressDeadlineReader(r io.Reader, conn net.Conn, step time.Duration) (*progressDeadlineReader, error) {
+	now := time.Now()
+	dl := now.Add(step)
+	if conn != nil {
+		if err := conn.SetReadDeadline(dl); err != nil {
+			return nil, err
+		}
+	}
+	return &progressDeadlineReader{
+		r:           r,
+		conn:        conn,
+		step:        step,
+		lastRefresh: now,
+		deadline:    dl,
+	}, nil
+}
+
+func (p *progressDeadlineReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 && p.conn != nil {
+		now := time.Now()
+		refreshInterval := min(time.Second, p.step/4)
+		if now.Sub(p.lastRefresh) >= refreshInterval {
+			dl := now.Add(p.step)
+			if derr := p.conn.SetReadDeadline(dl); derr != nil {
+				return n, derr
+			}
+			p.lastRefresh = now
+			p.deadline = dl
+		}
+	}
+	return n, err
+}
+
 // throttledReader is a request body behind the per-token throughput cap. It
 // reads first and pays after, like the scrubber: the bytes wait in our buffer
 // while the budget refills, and the peer is held back by TCP's flow control.
@@ -730,12 +902,16 @@ func (h *connHandler) rejectRateLimited(streamID uint32, metaLen uint32, dataLen
 type throttledReader struct {
 	r        io.Reader
 	h        *connHandler
+	pdr      *progressDeadlineReader
 	deadline time.Time
 }
 
 func (t *throttledReader) Read(p []byte) (int, error) {
 	n, err := t.r.Read(p)
 	if n > 0 {
+		if t.pdr != nil && t.pdr.deadline.After(t.deadline) {
+			t.deadline = t.pdr.deadline
+		}
 		if werr := t.h.waitBytes(n, &t.deadline, t.h.conn.SetReadDeadline); werr != nil {
 			return n, werr
 		}
