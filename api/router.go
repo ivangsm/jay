@@ -184,6 +184,17 @@ func (h *Handler) SetMaxObjectSize(n int64) {
 	h.objops.SetMaxObjectSize(n)
 }
 
+// Close stops background goroutines owned by the handler (such as
+// rate-limiter cleanup loops). Safe to call multiple times or on a nil
+// receiver.
+func (h *Handler) Close() {
+	if h == nil {
+		return
+	}
+	h.rateLimiter.Stop()
+	h.ipRateLimiter.Stop()
+}
+
 // ServeHTTP dispatches S3 requests based on path and method.
 //
 // Middleware order matters, outermost first:

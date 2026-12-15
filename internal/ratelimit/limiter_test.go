@@ -1,6 +1,8 @@
 package ratelimit
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -243,4 +245,59 @@ func TestStop_DisabledLimiterNoPanic(t *testing.T) {
 	l := New(Config{Rate: 0})
 	l.Stop()
 	l.Stop()
+}
+
+func TestLimiter_MaxBucketsCap(t *testing.T) {
+	l := New(Config{Rate: 10, Burst: 1, MaxBuckets: 5})
+	defer l.Stop()
+
+	for i := range 50 {
+		l.Allow(fmt.Sprintf("ip-%d", i))
+	}
+	if n := l.bucketCount(); n > 5 {
+		t.Fatalf("bucketCount exceeded MaxBuckets: got %d, want <= 5", n)
+	}
+}
+
+func TestLimiter_ConcurrentEvictionAndAllowRace(t *testing.T) {
+	l := New(Config{Rate: 1000, Burst: 5, MaxBuckets: 4})
+	defer l.Stop()
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				l.Allow(fmt.Sprintf("key-%d", (id*7+i)%16))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if n := l.bucketCount(); n > 4 {
+		t.Fatalf("bucketCount exceeded MaxBuckets after concurrent flood: got %d, want <= 4", n)
+	}
+}
+
+func TestLimiter_EvictedBucketRetriesCleanly(t *testing.T) {
+	l := New(Config{Rate: 1, Burst: 1, MaxBuckets: 4})
+	defer l.Stop()
+
+	if !l.Allow("k") {
+		t.Fatal("initial Allow must succeed")
+	}
+	val, ok := l.buckets.Load("k")
+	if !ok {
+		t.Fatal("expected bucket k in map")
+	}
+	b := val.(*bucket)
+	if !l.deleteBucket("k", b) {
+		t.Fatal("deleteBucket must succeed")
+	}
+	// Even if a caller holds a stale *bucket pointer marked evicted, Allow must
+	// recover by creating a fresh bucket.
+	if !l.Allow("k") {
+		t.Fatal("Allow after eviction must recreate bucket with full burst")
+	}
 }

@@ -3,9 +3,13 @@ package api
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"strings"
@@ -66,7 +70,8 @@ func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, bu
 		return
 	}
 
-	if _, err := h.db.GetBucket(bucketName); err != nil {
+	bucket, err := h.db.GetBucket(bucketName)
+	if err != nil {
 		if errors.Is(err, meta.ErrBucketNotFound) {
 			writeS3Error(w, r, http.StatusNotFound, S3ErrNoSuchBucket,
 				"Bucket not found", "/"+bucketName)
@@ -88,7 +93,54 @@ func (h *Handler) handleDeleteObjects(w http.ResponseWriter, r *http.Request, bu
 		return
 	}
 
-	writeXML(w, r, http.StatusOK, h.deleteBatch(r, token, bucketName, input))
+	writeXML(w, r, http.StatusOK, h.deleteBatch(r, token, bucketName, bucket, input))
+}
+
+var deleteCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
+type deleteBodyChecksum struct {
+	header string
+	digest func([]byte) string
+}
+
+var deleteBodyChecksums = []deleteBodyChecksum{
+	{
+		header: "Content-MD5",
+		digest: func(b []byte) string {
+			sum := md5.Sum(b)
+			return base64.StdEncoding.EncodeToString(sum[:])
+		},
+	},
+	{
+		header: "x-amz-checksum-sha256",
+		digest: func(b []byte) string {
+			sum := sha256.Sum256(b)
+			return base64.StdEncoding.EncodeToString(sum[:])
+		},
+	},
+	{
+		header: "x-amz-checksum-sha1",
+		digest: func(b []byte) string {
+			sum := sha1.Sum(b)
+			return base64.StdEncoding.EncodeToString(sum[:])
+		},
+	},
+	{
+		header: "x-amz-checksum-crc32",
+		digest: func(b []byte) string {
+			var buf [4]byte
+			binary.BigEndian.PutUint32(buf[:], crc32.ChecksumIEEE(b))
+			return base64.StdEncoding.EncodeToString(buf[:])
+		},
+	},
+	{
+		header: "x-amz-checksum-crc32c",
+		digest: func(b []byte) string {
+			var buf [4]byte
+			binary.BigEndian.PutUint32(buf[:], crc32.Checksum(b, deleteCRC32CTable))
+			return base64.StdEncoding.EncodeToString(buf[:])
+		},
+	},
 }
 
 // readDeleteBody buffers the request body under maxDeleteRequestSize and, when
@@ -126,15 +178,13 @@ func (h *Handler) readDeleteBody(w http.ResponseWriter, r *http.Request, bucketN
 		}
 	}
 
-	if declared := strings.TrimSpace(r.Header.Get("Content-MD5")); declared != "" {
-		// MD5 is not a security choice here: it is the digest S3 defines for
-		// this header, and the comparison is against a value the client sent in
-		// the clear anyway.
-		sum := md5.Sum(body)
-		if base64.StdEncoding.EncodeToString(sum[:]) != declared {
-			writeS3Error(w, r, http.StatusBadRequest, s3ErrBadDigest,
-				"The Content-MD5 you specified did not match what we received", "/"+bucketName)
-			return nil, false
+	for _, c := range deleteBodyChecksums {
+		if declared := strings.TrimSpace(r.Header.Get(c.header)); declared != "" {
+			if c.digest(body) != declared {
+				writeS3Error(w, r, http.StatusBadRequest, s3ErrBadDigest,
+					"The "+c.header+" you specified did not match what we received", "/"+bucketName)
+				return nil, false
+			}
 		}
 	}
 
@@ -171,14 +221,32 @@ func (h *Handler) parseDeleteInput(w http.ResponseWriter, r *http.Request, bucke
 	return &input, true
 }
 
-// deleteBatch runs the per-key deletes and builds the response. Every entry of
-// the request lands in exactly one of the two lists.
-func (h *Handler) deleteBatch(r *http.Request, token *meta.Token, bucketName string, input *DeleteObjectsInput) DeleteResult {
-	identity := h.buildIdentity(r, meta.ActionObjectDelete)
+// deleteBatch runs the per-key deletes in a single bbolt batch transaction
+// and builds the response. Every entry of the request lands in exactly one of
+// the two lists.
+func (h *Handler) deleteBatch(r *http.Request, token *meta.Token, bucketName string, bucket *meta.Bucket, input *DeleteObjectsInput) DeleteResult {
+	identity := h.buildIdentityWithBucket(r, meta.ActionObjectDelete, bucket)
 	result := DeleteResult{XMLNS: s3Namespace}
 
+	batchIndex := make([]int, len(input.Objects))
+	batchKeys := make([]string, 0, len(input.Objects))
+	for i, entry := range input.Objects {
+		if entry.Key == "" || entry.VersionID != "" {
+			batchIndex[i] = -1
+			continue
+		}
+		batchIndex[i] = len(batchKeys)
+		batchKeys = append(batchKeys, entry.Key)
+	}
+
+	var batchResults []objops.DeleteBatchResult
+	var batchErr error
+	if len(batchKeys) > 0 {
+		batchResults, batchErr = h.objops.DeleteObjectsBatch(r.Context(), token, bucketName, batchKeys, identity)
+	}
+
 	deleted := 0
-	for _, entry := range input.Objects {
+	for i, entry := range input.Objects {
 		switch {
 		case entry.Key == "":
 			result.Errors = append(result.Errors, DeleteObjectError{
@@ -198,10 +266,11 @@ func (h *Handler) deleteBatch(r *http.Request, token *meta.Token, bucketName str
 			continue
 		}
 
-		// objops owns the delete path for every transport. It is also where the
-		// per-key authorization lives, so this loop cannot accidentally delete
-		// past the token's prefix scope or past a bucket policy deny.
-		if err := h.objops.DeleteObject(r.Context(), token, bucketName, entry.Key, identity); err != nil {
+		err := batchErr
+		if err == nil {
+			err = batchResults[batchIndex[i]].Err
+		}
+		if err != nil {
 			code, message := deleteObjectsErrorFor(err)
 			if code == S3ErrAccessDenied && h.metrics != nil {
 				h.metrics.AuthFailures.Add(1)

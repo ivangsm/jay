@@ -15,14 +15,25 @@ import (
 	"github.com/ivangsm/jay/meta"
 )
 
+const maxCreateBucketBody = 64 << 10 // 64 KiB for optional LocationConstraint XML
+
 // handleCreateBucket handles PUT /<bucket>
 func (h *Handler) handleCreateBucket(w http.ResponseWriter, r *http.Request, bucketName string) {
-	// Drain request body — AWS CLI sends LocationConstraint XML
-	_, _ = io.Copy(io.Discard, r.Body)
-
 	token, ok := h.requireAuth(r, w, meta.ActionBucketWriteMeta, bucketName, "")
 	if !ok {
 		return
+	}
+	if token != nil && len(token.PrefixScope) > 0 {
+		if h.metrics != nil {
+			h.metrics.AuthFailures.Add(1)
+		}
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
+		return
+	}
+
+	// Drain bounded request body after auth — AWS CLI sends LocationConstraint XML
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxCreateBucketBody))
 	}
 
 	accountID := ""
@@ -58,6 +69,13 @@ func (h *Handler) handleCreateBucket(w http.ResponseWriter, r *http.Request, buc
 func (h *Handler) handleDeleteBucket(w http.ResponseWriter, r *http.Request, bucketName string) {
 	token, ok := h.requireAuth(r, w, meta.ActionBucketWriteMeta, bucketName, "")
 	if !ok {
+		return
+	}
+	if token != nil && len(token.PrefixScope) > 0 {
+		if h.metrics != nil {
+			h.metrics.AuthFailures.Add(1)
+		}
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
 		return
 	}
 
@@ -128,7 +146,7 @@ func (h *Handler) handleHeadBucket(w http.ResponseWriter, r *http.Request, bucke
 	// Reading another account's bucket metadata is still cross-tenant access.
 	// HEAD carries no XML body, so the gate is applied by hand here to answer
 	// with a bare 403.
-	if err := auth.AuthorizeBucketAccess(token, bucket, meta.ActionBucketReadMeta, "", clientIP(r, h.trustProxyHeaders)); err != nil {
+	if err := auth.AuthorizeBucketAccess(token, bucket, meta.ActionBucketReadMeta, "", clientIP(r, h.trustProxyHeaders)); err != nil || h.isBucketPolicyDenied(r, bucket, meta.ActionBucketReadMeta, "") {
 		if h.metrics != nil {
 			h.metrics.AuthFailures.Add(1)
 		}

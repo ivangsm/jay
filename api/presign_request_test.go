@@ -204,3 +204,76 @@ func TestPresignRequest_RefusalsLeaveURLIntact(t *testing.T) {
 		})
 	}
 }
+
+func TestPresignRequest_PutCopySourceHijack_Rejected(t *testing.T) {
+	h, db, tok, secret := presignFixture(t)
+	putObjectForTest(t, h, tok, secret, "pb", "victim", "secret-payload")
+
+	r := httptest.NewRequest(http.MethodPut, "/pb/up", nil)
+	if err := PresignRequest(r, presignTestSecret, tok.TokenID, time.Minute); err != nil {
+		t.Fatalf("PresignRequest: %v", err)
+	}
+	r.Header.Set("x-amz-copy-source", "/pb/victim")
+
+	w := presignServe(h, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "<Code>AccessDenied</Code>") {
+		t.Fatalf("want AccessDenied code, got: %s", w.Body.String())
+	}
+	if presignObjectExists(t, db, "pb", "up") {
+		t.Fatal("hijacked X-Jay presigned PUT created /pb/up")
+	}
+}
+
+func TestPresignRequest_PutCopySourceSigned_WorksAndTamperIs403(t *testing.T) {
+	h, db, tok, secret := presignFixture(t)
+	putObjectForTest(t, h, tok, secret, "pb", "victim", "secret-payload")
+	putObjectForTest(t, h, tok, secret, "pb", "other", "other-payload")
+
+	// Signing WITH x-amz-copy-source present (as internal/console/proxy_s3.go does) succeeds.
+	r := httptest.NewRequest(http.MethodPut, "/pb/copied", nil)
+	r.Header.Set("x-amz-copy-source", "/pb/victim")
+	if err := PresignRequest(r, presignTestSecret, tok.TokenID, time.Minute); err != nil {
+		t.Fatalf("PresignRequest: %v", err)
+	}
+	if w := presignServe(h, r); w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if !presignObjectExists(t, db, "pb", "copied") {
+		t.Fatal("signed copy PUT did not create /pb/copied")
+	}
+
+	tamperCases := map[string]func(req *http.Request){
+		"altered copy source": func(req *http.Request) {
+			req.Header.Set("x-amz-copy-source", "/pb/other")
+		},
+		"added metadata directive": func(req *http.Request) {
+			req.Header.Set("x-amz-metadata-directive", "REPLACE")
+		},
+		"added copy source range": func(req *http.Request) {
+			req.Header.Set("x-amz-copy-source-range", "bytes=0-3")
+		},
+		"removed copy source": func(req *http.Request) {
+			req.Header.Del("x-amz-copy-source")
+		},
+	}
+	for name, mutate := range tamperCases {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/pb/tampered", nil)
+			req.Header.Set("x-amz-copy-source", "/pb/victim")
+			if err := PresignRequest(req, presignTestSecret, tok.TokenID, time.Minute); err != nil {
+				t.Fatalf("PresignRequest: %v", err)
+			}
+			mutate(req)
+			w := presignServe(h, req)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+			}
+			if presignObjectExists(t, db, "pb", "tampered") {
+				t.Fatal("tampered copy request created /pb/tampered")
+			}
+		})
+	}
+}

@@ -2,10 +2,14 @@ package api
 
 import (
 	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -390,5 +394,117 @@ func TestDeleteObjects_ResponseShape(t *testing.T) {
 	}
 	if ct := w.Header().Get("Content-Type"); ct != "application/xml" {
 		t.Errorf("Content-Type = %q, want application/xml", ct)
+	}
+}
+
+func TestDeleteObjects_ChecksumHeaders(t *testing.T) {
+	body := deleteRequest("a.jpg")
+	b := []byte(body)
+
+	sha256Sum := sha256.Sum256(b)
+	sha1Sum := sha1.Sum(b)
+	var crc32Buf, crc32cBuf [4]byte
+	binary.BigEndian.PutUint32(crc32Buf[:], crc32.ChecksumIEEE(b))
+	binary.BigEndian.PutUint32(crc32cBuf[:], crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)))
+
+	cases := []struct {
+		header string
+		valid  string
+		bad    string
+	}{
+		{"x-amz-checksum-sha256", base64.StdEncoding.EncodeToString(sha256Sum[:]), base64.StdEncoding.EncodeToString(make([]byte, 32))},
+		{"x-amz-checksum-sha1", base64.StdEncoding.EncodeToString(sha1Sum[:]), base64.StdEncoding.EncodeToString(make([]byte, 20))},
+		{"x-amz-checksum-crc32", base64.StdEncoding.EncodeToString(crc32Buf[:]), "AAAAAA=="},
+		{"x-amz-checksum-crc32c", base64.StdEncoding.EncodeToString(crc32cBuf[:]), "AAAAAA=="},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.header+"/valid", func(t *testing.T) {
+			h, db, tok, secret := fullSetupTestHandler(t)
+			authz := authHeader(tok, secret)
+			createBucketForTest(t, db, tok.AccountID, "photos")
+			putObjectForTest(t, h, tok, secret, "photos", "a.jpg", "aaa")
+
+			req := httptest.NewRequest(http.MethodPost, "/photos?delete", strings.NewReader(body))
+			req.Header.Set("Authorization", authz)
+			req.Header.Set(tc.header, tc.valid)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+			}
+			if objectExists(t, db, "photos", "a.jpg") {
+				t.Fatal("object survived valid checksum delete")
+			}
+		})
+
+		t.Run(tc.header+"/mismatch", func(t *testing.T) {
+			h, db, tok, secret := fullSetupTestHandler(t)
+			authz := authHeader(tok, secret)
+			createBucketForTest(t, db, tok.AccountID, "photos")
+			putObjectForTest(t, h, tok, secret, "photos", "a.jpg", "aaa")
+
+			req := httptest.NewRequest(http.MethodPost, "/photos?delete", strings.NewReader(body))
+			req.Header.Set("Authorization", authz)
+			req.Header.Set(tc.header, tc.bad)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), s3ErrBadDigest) {
+				t.Fatalf("want 400 BadDigest, got %d: %s", w.Code, w.Body.String())
+			}
+			if !objectExists(t, db, "photos", "a.jpg") {
+				t.Fatal("mismatched checksum deleted object")
+			}
+		})
+	}
+}
+
+func TestDeleteObjects_BatchMixedOutcomesAndMetrics(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	createBucketForTest(t, db, tok.AccountID, "photos")
+	putObjectForTest(t, h, tok, secret, "photos", "allowed/one.jpg", "1")
+	putObjectForTest(t, h, tok, secret, "photos", "allowed/two.jpg", "2")
+	putObjectForTest(t, h, tok, secret, "photos", "denied/keep.jpg", "3")
+
+	scoped, scopedSecret := scopedToken(t, db, tok.AccountID, "batch-scoped", meta.AllActions, nil, []string{"allowed/"})
+	reqBody := `<Delete>` +
+		`<Object><Key></Key></Object>` +
+		`<Object><Key>allowed/one.jpg</Key></Object>` +
+		`<Object><Key>allowed/two.jpg</Key><VersionId>v1</VersionId></Object>` +
+		`<Object><Key>denied/keep.jpg</Key></Object>` +
+		`<Object><Key>allowed/missing.jpg</Key></Object>` +
+		`</Delete>`
+
+	w := do(t, h, authHeader(scoped, scopedSecret), http.MethodPost, "/photos?delete", reqBody)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	res := decodeDeleteResult(t, w.Body.String())
+	if len(res.Deleted) != 2 || res.Deleted[0].Key != "allowed/one.jpg" || res.Deleted[1].Key != "allowed/missing.jpg" {
+		t.Fatalf("unexpected Deleted list: %+v", res.Deleted)
+	}
+	if len(res.Errors) != 3 {
+		t.Fatalf("want 3 Errors, got %+v", res.Errors)
+	}
+	if res.Errors[0].Code != S3ErrInvalidArgument || res.Errors[1].Code != S3ErrNotImplemented || res.Errors[2].Code != S3ErrAccessDenied {
+		t.Fatalf("unexpected Error codes: %+v", res.Errors)
+	}
+
+	if objectExists(t, db, "photos", "allowed/one.jpg") {
+		t.Fatal("allowed/one.jpg still exists")
+	}
+	if !objectExists(t, db, "photos", "allowed/two.jpg") {
+		t.Fatal("versioned allowed/two.jpg was deleted")
+	}
+	if !objectExists(t, db, "photos", "denied/keep.jpg") {
+		t.Fatal("denied/keep.jpg was deleted")
+	}
+	if got := h.metrics.DeleteObjectTotal.Load(); got != 2 {
+		t.Fatalf("DeleteObjectTotal = %d, want 2", got)
+	}
+	if got := h.metrics.AuthFailures.Load(); got != 1 {
+		t.Fatalf("AuthFailures = %d, want 1", got)
 	}
 }

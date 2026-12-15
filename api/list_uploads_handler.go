@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ivangsm/jay/auth"
 	"github.com/ivangsm/jay/meta"
 )
 
@@ -59,8 +60,13 @@ func (h *Handler) handleListMultipartUploads(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if h.denyMultipartPolicy(w, r, bucket, meta.ActionObjectList, "") {
+	if h.denyBucketPolicy(w, r, bucket, meta.ActionObjectList, "") {
 		return
+	}
+	if prefix := r.URL.Query().Get("prefix"); prefix != "" {
+		if h.denyBucketPolicy(w, r, bucket, meta.ActionObjectList, prefix) {
+			return
+		}
 	}
 
 	uploads, err := h.db.ListMultipartUploads(bucket.ID)
@@ -69,6 +75,29 @@ func (h *Handler) handleListMultipartUploads(w http.ResponseWriter, r *http.Requ
 		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError,
 			"Internal error", "/"+bucketName)
 		return
+	}
+
+	if len(bucket.PolicyJSON) > 0 {
+		policy, perr := auth.ParsePolicy(bucket.PolicyJSON)
+		if perr != nil {
+			h.log.Warn("list multipart uploads: malformed bucket policy, failing closed", "bucket", bucketName, "err", perr)
+			if h.metrics != nil {
+				h.metrics.AuthFailures.Add(1)
+			}
+			writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
+			return
+		}
+		if policy != nil {
+			srcIP := clientIP(r, h.trustProxyHeaders)
+			filtered := uploads[:0]
+			for _, u := range uploads {
+				if auth.EvaluatePolicyDeny(policy, token.TokenID, meta.ActionObjectList, u.ObjectKey, srcIP) {
+					continue
+				}
+				filtered = append(filtered, u)
+			}
+			uploads = filtered
+		}
 	}
 
 	if h.metrics != nil {

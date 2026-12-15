@@ -16,7 +16,10 @@ import (
 
 type ctxKey int
 
-const ctxKeyToken ctxKey = iota
+const (
+	ctxKeyToken ctxKey = iota
+	ctxKeyAuthErr
+)
 
 // requestIDFromContext returns the ID withRequestID installed. The ID itself —
 // how it is minted, where it lives in the context, which header carries it —
@@ -29,6 +32,13 @@ func requestIDFromContext(ctx context.Context) string {
 func tokenFromContext(ctx context.Context) *meta.Token {
 	if t, ok := ctx.Value(ctxKeyToken).(*meta.Token); ok {
 		return t
+	}
+	return nil
+}
+
+func authErrFromContext(ctx context.Context) error {
+	if err, ok := ctx.Value(ctxKeyAuthErr).(error); ok {
+		return err
 	}
 	return nil
 }
@@ -54,16 +64,29 @@ func (h *Handler) withRequestID(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// withAuth authenticates the request and puts the resulting token (possibly
-// nil) in the context. The request ID is already there — see withRequestID.
+// withAuth authenticates the request and puts the resulting token (or
+// non-ErrNoCredentials auth error) in the context. The request ID is already
+// there — see withRequestID.
 //
-// Authentication never fails here: an unauthenticated request carries a nil
-// token and every handler refuses it through requireAuth, which is also what
-// lets a public-read bucket answer without credentials.
+// Authentication errors are preserved so requireAuthBucket can reject failed
+// explicit credentials with their real S3 error instead of degrading to
+// anonymous on public-read buckets or masking them as "Authentication required".
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token, _ := h.auth.Authenticate(r)
-		next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyToken, token)))
+		var (
+			token *meta.Token
+			err   error
+		)
+		if auth.IsPresignedSigV4(r) {
+			token, err = h.auth.AuthenticatePresignedSigV4(r)
+		} else {
+			token, err = h.auth.Authenticate(r)
+		}
+		ctx := context.WithValue(r.Context(), ctxKeyToken, token)
+		if err != nil && !errors.Is(err, auth.ErrNoCredentials) {
+			ctx = context.WithValue(ctx, ctxKeyAuthErr, err)
+		}
+		next(w, r.WithContext(ctx))
 	}
 }
 
@@ -196,15 +219,24 @@ func (h *Handler) requireAuth(r *http.Request, w http.ResponseWriter, action, bu
 func (h *Handler) requireAuthBucket(r *http.Request, w http.ResponseWriter, action, bucketName, objectKey string) (*meta.Token, *meta.Bucket, bool) {
 	token := tokenFromContext(r.Context())
 
-	// For read operations on public buckets, allow without token
+	// For read operations on public buckets, allow without token — unless
+	// explicit credentials were supplied and failed authentication.
 	if token == nil {
+		if authErr := authErrFromContext(r.Context()); authErr != nil {
+			h.writeAuthError(w, r, authErr)
+			return nil, nil, false
+		}
 		if (action == meta.ActionObjectGet || action == meta.ActionObjectList) && h.auth.IsPublicRead(bucketName) {
 			return nil, nil, true
 		}
 		if h.metrics != nil {
 			h.metrics.AuthFailures.Add(1)
 		}
-		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Authentication required", r.URL.Path)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Authentication required", r.URL.Path)
+		}
 		return nil, nil, false
 	}
 
@@ -222,6 +254,50 @@ func (h *Handler) requireAuthBucket(r *http.Request, w http.ResponseWriter, acti
 	}
 
 	return token, bucket, true
+}
+
+func (h *Handler) writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
+	if h.writeChunkedBodyError(w, r, err, r.URL.Path) {
+		return
+	}
+	if errors.Is(err, auth.ErrChunkedBodyUnsupported) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		writeS3Error(w, r, http.StatusNotImplemented, S3ErrNotImplemented, err.Error(), r.URL.Path)
+		return
+	}
+	if strings.Contains(err.Error(), "signed payload exceeds") {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrMaxMessageLengthExceeded,
+			"Signed payload exceeds maximum allowed size", r.URL.Path)
+		return
+	}
+	if errors.Is(err, auth.ErrInvalidCredentials) ||
+		errors.Is(err, auth.ErrTokenExpired) ||
+		errors.Is(err, auth.ErrTokenRevoked) ||
+		errors.Is(err, auth.ErrAccessDenied) {
+		if h.metrics != nil {
+			h.metrics.AuthFailures.Add(1)
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Invalid credentials", r.URL.Path)
+		return
+	}
+
+	h.log.Error("authenticate request", "err", err, "path", r.URL.Path)
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Internal error", r.URL.Path)
 }
 
 // authorizeBucketAccess resolves the named bucket and applies the cross-account
@@ -270,8 +346,51 @@ func (h *Handler) authorizeLoadedBucket(
 		if h.metrics != nil {
 			h.metrics.AuthFailures.Add(1)
 		}
-		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
+		}
 		return false
+	}
+	if action == meta.ActionBucketReadMeta || action == meta.ActionBucketWriteMeta || action == meta.ActionObjectList {
+		return !h.denyBucketPolicy(w, r, bucket, action, objectKey)
+	}
+	return true
+}
+
+// isBucketPolicyDenied reports whether bucket's policy explicitly denies the
+// request or is malformed (fail-closed).
+func (h *Handler) isBucketPolicyDenied(r *http.Request, bucket *meta.Bucket, action, objectKey string) bool {
+	if bucket == nil || len(bucket.PolicyJSON) == 0 {
+		return false
+	}
+	policy, err := auth.ParsePolicy(bucket.PolicyJSON)
+	if err != nil {
+		h.log.Warn("bucket policy: malformed policy, failing closed", "bucket", bucket.Name, "err", err)
+		return true
+	}
+	tokenID := ""
+	if tok := tokenFromContext(r.Context()); tok != nil {
+		tokenID = tok.TokenID
+	}
+	return auth.EvaluatePolicyDeny(policy, tokenID, action, objectKey, clientIP(r, h.trustProxyHeaders))
+}
+
+// denyBucketPolicy checks whether bucket's policy explicitly denies the request
+// (or is malformed, failing closed) and writes a 403 AccessDenied response when
+// refused.
+func (h *Handler) denyBucketPolicy(w http.ResponseWriter, r *http.Request, bucket *meta.Bucket, action, objectKey string) bool {
+	if !h.isBucketPolicyDenied(r, bucket, action, objectKey) {
+		return false
+	}
+	if h.metrics != nil {
+		h.metrics.AuthFailures.Add(1)
+	}
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusForbidden)
+	} else {
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", r.URL.Path)
 	}
 	return true
 }
@@ -283,11 +402,46 @@ func (h *Handler) authorizeLoadedBucket(
 // object_handlers.go and the middleware order in router.go refer to it.
 type statusWriter = accesslog.Recorder
 
-// sanitizeHeaderValue removes \r and \n characters to prevent CRLF header injection.
-var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
-
+// sanitizeHeaderValue strips \r, \n, \x00, and other ASCII control characters
+// (preserving \t) to prevent CRLF / header injection.
 func sanitizeHeaderValue(v string) string {
-	return headerSanitizer.Replace(v)
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\x00' || (r < 0x20 && r != '\t') || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+}
+
+// sanitizeHeaderKey strips control characters from a header name and reports
+// whether the resulting name is a valid HTTP header token (RFC 9110 tchar).
+func sanitizeHeaderKey(k string) (string, bool) {
+	cleaned := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r >= 0x7f {
+			return -1
+		}
+		return r
+	}, k)
+	if cleaned == "" {
+		return "", false
+	}
+	for i := 0; i < len(cleaned); i++ {
+		if !isHTTPTokenChar(cleaned[i]) {
+			return "", false
+		}
+	}
+	return cleaned, true
+}
+
+func isHTTPTokenChar(c byte) bool {
+	if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
 }
 
 func s3OpFromRequest(r *http.Request) string {

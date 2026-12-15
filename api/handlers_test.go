@@ -1,13 +1,19 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/ivangsm/jay/meta"
@@ -895,5 +901,424 @@ func TestParseRange_NonEmptyObject(t *testing.T) {
 			t.Errorf("parseRange(%q, %d) = (%d, %d, %v), want (%d, %d, %v)",
 				tc.hdr, tc.total, start, end, ok, tc.start, tc.end, tc.ok)
 		}
+	}
+}
+
+// ── P2 Audit Tests (Object, Copy, Auth) ────────────────────────────────────
+
+func TestPutObject_EarlyContentLengthRejection(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	h.SetMaxObjectSize(10)
+	b := createBucketForTest(t, db, tok.AccountID, "early-limit-bkt")
+
+	body := &trackingReader{data: strings.Repeat("x", 11)}
+	req := httptest.NewRequest(http.MethodPut, "/early-limit-bkt/big.bin", body)
+	req.ContentLength = 11
+	req.Header.Set("Authorization", authHeader(tok, secret))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), s3ErrEntityTooLarge) {
+		t.Fatalf("want 400 EntityTooLarge, got %d: %s", w.Code, w.Body.String())
+	}
+	if body.called {
+		t.Fatal("PutObject read request body despite Content-Length exceeding MaxObjectSize")
+	}
+	if _, err := db.GetObjectMeta(b.ID, "big.bin"); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("oversized object should not be in DB, got err=%v", err)
+	}
+
+	// Exact limit still succeeds.
+	okReq := httptest.NewRequest(http.MethodPut, "/early-limit-bkt/ok.bin", strings.NewReader("0123456789"))
+	okReq.Header.Set("Authorization", authHeader(tok, secret))
+	okW := httptest.NewRecorder()
+	h.ServeHTTP(okW, okReq)
+	if okW.Code != http.StatusOK {
+		t.Fatalf("exact limit want 200, got %d: %s", okW.Code, okW.Body.String())
+	}
+}
+
+func TestGetObject_MissingPhysicalFileReturns404(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	b := createBucketForTest(t, db, tok.AccountID, "enoent-bkt")
+	putObjectForTest(t, h, tok, secret, "enoent-bkt", "vanished.txt", "hello")
+
+	obj, err := db.GetObjectMeta(b.ID, "vanished.txt")
+	if err != nil {
+		t.Fatalf("get object meta: %v", err)
+	}
+	if err := h.store.DeleteObject(obj.LocationRef); err != nil {
+		t.Fatalf("delete backing file: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/enoent-bkt/vanished.txt", nil)
+	req.Header.Set("Authorization", authHeader(tok, secret))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), S3ErrNoSuchKey) {
+		t.Fatalf("want 404 NoSuchKey, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestGetObject_ConcurrentOverwriteRetriesENOENT(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	createBucketForTest(t, db, tok.AccountID, "race-bkt")
+	putObjectForTest(t, h, tok, secret, "race-bkt", "key.txt", "initial")
+
+	const workers = 4
+	const iters = 25
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iters)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range iters {
+			req := httptest.NewRequest(http.MethodPut, "/race-bkt/key.txt", strings.NewReader(fmt.Sprintf("val-%d", i)))
+			req.Header.Set("Authorization", authHeader(tok, secret))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errs <- fmt.Errorf("put %d failed: %d %s", i, w.Code, w.Body.String())
+			}
+		}
+	}()
+
+	for range workers - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iters {
+				req := httptest.NewRequest(http.MethodGet, "/race-bkt/key.txt", nil)
+				req.Header.Set("Authorization", authHeader(tok, secret))
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					errs <- fmt.Errorf("get failed: %d %s", w.Code, w.Body.String())
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+type failingAfterWriter struct {
+	header http.Header
+	code   int
+	limit  int
+	wrote  int
+}
+
+func (f *failingAfterWriter) Header() http.Header {
+	if f.header == nil {
+		f.header = make(http.Header)
+	}
+	return f.header
+}
+
+func (f *failingAfterWriter) WriteHeader(statusCode int) {
+	f.code = statusCode
+}
+
+func (f *failingAfterWriter) Write(p []byte) (int, error) {
+	rem := f.limit - f.wrote
+	if rem <= 0 {
+		return 0, errors.New("client disconnected")
+	}
+	if len(p) <= rem {
+		f.wrote += len(p)
+		return len(p), nil
+	}
+	f.wrote += rem
+	return rem, errors.New("client disconnected")
+}
+
+func TestObjectMetrics_HeadPostAuthAndBytesDownloadedPostCopy(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	createBucketForTest(t, db, tok.AccountID, "metrics-bkt")
+	putObjectForTest(t, h, tok, secret, "metrics-bkt", "data.txt", "0123456789")
+
+	// Unauthenticated HEAD must not increment HeadObjectTotal.
+	unauthReq := httptest.NewRequest(http.MethodHead, "/metrics-bkt/data.txt", nil)
+	unauthW := httptest.NewRecorder()
+	h.ServeHTTP(unauthW, unauthReq)
+	if unauthW.Code != http.StatusForbidden {
+		t.Fatalf("unauth HEAD want 403, got %d", unauthW.Code)
+	}
+	if got := h.metrics.HeadObjectTotal.Load(); got != 0 {
+		t.Fatalf("HeadObjectTotal after failed auth = %d, want 0", got)
+	}
+
+	// Authorized HEAD increments HeadObjectTotal.
+	headReq := httptest.NewRequest(http.MethodHead, "/metrics-bkt/data.txt", nil)
+	headReq.Header.Set("Authorization", authHeader(tok, secret))
+	headW := httptest.NewRecorder()
+	h.ServeHTTP(headW, headReq)
+	if headW.Code != http.StatusOK {
+		t.Fatalf("auth HEAD want 200, got %d", headW.Code)
+	}
+	if got := h.metrics.HeadObjectTotal.Load(); got != 1 {
+		t.Fatalf("HeadObjectTotal after auth = %d, want 1", got)
+	}
+
+	// Truncated GET write counts only the 3 bytes actually written, not all 10.
+	fw := &failingAfterWriter{limit: 3}
+	getReq := httptest.NewRequest(http.MethodGet, "/metrics-bkt/data.txt", nil)
+	getReq.Header.Set("Authorization", authHeader(tok, secret))
+	h.ServeHTTP(fw, getReq)
+	if got := h.metrics.BytesDownloaded.Load(); got != 3 {
+		t.Fatalf("BytesDownloaded after 3-byte failure = %d, want 3", got)
+	}
+
+	// Truncated Range GET counts only the 2 bytes written out of the 5-byte range.
+	fwRange := &failingAfterWriter{limit: 2}
+	rangeReq := httptest.NewRequest(http.MethodGet, "/metrics-bkt/data.txt", nil)
+	rangeReq.Header.Set("Authorization", authHeader(tok, secret))
+	rangeReq.Header.Set("Range", "bytes=0-4")
+	h.ServeHTTP(fwRange, rangeReq)
+	if got := h.metrics.BytesDownloaded.Load(); got != 5 {
+		t.Fatalf("BytesDownloaded after 2-byte range failure = %d, want 5", got)
+	}
+}
+
+func TestCopyObject_MetadataDirective(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	createBucketForTest(t, db, tok.AccountID, "cp-src")
+	dst := createBucketForTest(t, db, tok.AccountID, "cp-dst")
+
+	putReq := httptest.NewRequest(http.MethodPut, "/cp-src/orig.txt", strings.NewReader("payload"))
+	putReq.Header.Set("Authorization", authHeader(tok, secret))
+	putReq.Header.Set("Content-Type", "text/plain")
+	putReq.Header.Set("x-amz-meta-author", "alice")
+	putReq.Header.Set("x-amz-meta-keep", "yes")
+	putW := httptest.NewRecorder()
+	h.ServeHTTP(putW, putReq)
+	if putW.Code != http.StatusOK {
+		t.Fatalf("put source: %d %s", putW.Code, putW.Body.String())
+	}
+
+	// Case-insensitive COPY preserves source metadata.
+	copyReq := httptest.NewRequest(http.MethodPut, "/cp-dst/copied.txt", nil)
+	copyReq.Header.Set("Authorization", authHeader(tok, secret))
+	copyReq.Header.Set("x-amz-copy-source", "/cp-src/orig.txt")
+	copyReq.Header.Set("x-amz-metadata-directive", "copy")
+	copyReq.Header.Set("Content-Type", "application/octet-stream")
+	copyReq.Header.Set("x-amz-meta-new", "ignored")
+	copyW := httptest.NewRecorder()
+	h.ServeHTTP(copyW, copyReq)
+	if copyW.Code != http.StatusOK {
+		t.Fatalf("copy directive want 200, got %d: %s", copyW.Code, copyW.Body.String())
+	}
+	copiedObj, err := db.GetObjectMeta(dst.ID, "copied.txt")
+	if err != nil {
+		t.Fatalf("get copied meta: %v", err)
+	}
+	if copiedObj.ContentType != "text/plain" || copiedObj.MetadataHeaders["x-amz-meta-author"] != "alice" || copiedObj.MetadataHeaders["x-amz-meta-keep"] != "yes" {
+		t.Fatalf("COPY did not preserve source metadata: ct=%q meta=%v", copiedObj.ContentType, copiedObj.MetadataHeaders)
+	}
+	if _, exists := copiedObj.MetadataHeaders["x-amz-meta-new"]; exists {
+		t.Fatalf("COPY leaked new metadata header: %v", copiedObj.MetadataHeaders)
+	}
+
+	// REPLACE overrides Content-Type and replaces user metadata with sanitized headers.
+	repReq := httptest.NewRequest(http.MethodPut, "/cp-dst/replaced.txt", nil)
+	repReq.Header.Set("Authorization", authHeader(tok, secret))
+	repReq.Header.Set("x-amz-copy-source", "/cp-src/orig.txt")
+	repReq.Header.Set("x-amz-metadata-directive", "replace")
+	repReq.Header.Set("Content-Type", "application/json")
+	repReq.Header.Set("x-amz-meta-author", "bob")
+	repReq.Header.Set("x-amz-meta-clean", "val\r\nX-Evil: 1")
+	repW := httptest.NewRecorder()
+	h.ServeHTTP(repW, repReq)
+	if repW.Code != http.StatusOK {
+		t.Fatalf("REPLACE want 200, got %d: %s", repW.Code, repW.Body.String())
+	}
+	repObj, err := db.GetObjectMeta(dst.ID, "replaced.txt")
+	if err != nil {
+		t.Fatalf("get replaced meta: %v", err)
+	}
+	if repObj.ContentType != "application/json" {
+		t.Fatalf("REPLACE ContentType = %q, want application/json", repObj.ContentType)
+	}
+	if repObj.MetadataHeaders["x-amz-meta-author"] != "bob" || repObj.MetadataHeaders["x-amz-meta-clean"] != "valX-Evil: 1" {
+		t.Fatalf("REPLACE MetadataHeaders = %v", repObj.MetadataHeaders)
+	}
+	if _, exists := repObj.MetadataHeaders["x-amz-meta-keep"]; exists {
+		t.Fatalf("REPLACE retained old x-amz-meta-keep: %v", repObj.MetadataHeaders)
+	}
+
+	// Invalid directive returns 400 InvalidArgument without copying.
+	badReq := httptest.NewRequest(http.MethodPut, "/cp-dst/bad.txt", nil)
+	badReq.Header.Set("Authorization", authHeader(tok, secret))
+	badReq.Header.Set("x-amz-copy-source", "/cp-src/orig.txt")
+	badReq.Header.Set("x-amz-metadata-directive", "MERGE")
+	badW := httptest.NewRecorder()
+	h.ServeHTTP(badW, badReq)
+	if badW.Code != http.StatusBadRequest || !strings.Contains(badW.Body.String(), S3ErrInvalidArgument) {
+		t.Fatalf("invalid directive want 400 InvalidArgument, got %d: %s", badW.Code, badW.Body.String())
+	}
+	if _, err := db.GetObjectMeta(dst.ID, "bad.txt"); !errors.Is(err, meta.ErrObjectNotFound) {
+		t.Fatalf("invalid directive created destination object, err=%v", err)
+	}
+}
+
+func signSigV4HeaderRequest(t *testing.T, r *http.Request, accessKey, secret, payloadHash string, now time.Time) {
+	t.Helper()
+	amzDate := now.UTC().Format("20060102T150405Z")
+	dateStamp := now.UTC().Format("20060102")
+	r.Host = "jay.test"
+	r.Header.Set("Host", r.Host)
+	r.Header.Set("X-Amz-Date", amzDate)
+	r.Header.Set("x-amz-content-sha256", payloadHash)
+
+	canonHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", r.Host, payloadHash, amzDate)
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	canonReq := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s",
+		r.Method, r.URL.EscapedPath(), r.URL.RawQuery, canonHeaders, signedHeaders, payloadHash)
+	scope := dateStamp + "/us-east-1/s3/aws4_request"
+	canonSum := sha256.Sum256([]byte(canonReq))
+	strToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(canonSum[:])
+
+	hmacSHA := func(key, data []byte) []byte {
+		m := hmac.New(sha256.New, key)
+		m.Write(data)
+		return m.Sum(nil)
+	}
+	kDate := hmacSHA([]byte("AWS4"+secret), []byte(dateStamp))
+	kRegion := hmacSHA(kDate, []byte("us-east-1"))
+	kService := hmacSHA(kRegion, []byte("s3"))
+	kSigning := hmacSHA(kService, []byte("aws4_request"))
+	sig := hex.EncodeToString(hmacSHA(kSigning, []byte(strToSign)))
+
+	r.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		accessKey, scope, signedHeaders, sig))
+}
+
+func TestWithAuth_NoSilentAnonymousDowngradeAndPreservesAuthError(t *testing.T) {
+	h, db, tok, secret := fullSetupTestHandler(t)
+	pub := &meta.Bucket{
+		ID:             uuid.New().String(),
+		Name:           "pub-auth-bkt",
+		OwnerAccountID: tok.AccountID,
+		Visibility:     meta.VisibilityPublicRead,
+		Status:         "active",
+	}
+	if err := db.CreateBucket(pub); err != nil {
+		t.Fatalf("create public bucket: %v", err)
+	}
+	putObjectForTest(t, h, tok, secret, "pub-auth-bkt", "hello.txt", "public-secret")
+
+	// Expired token for testing explicit expired credentials.
+	expAt := time.Now().Add(-time.Hour)
+	expSecret := "exp-secret"
+	expTok := &meta.Token{
+		TokenID:        "expired-token",
+		AccountID:      tok.AccountID,
+		Name:           "expired",
+		SecretHash:     testHash(t, expSecret),
+		SecretKey:      expSecret,
+		AllowedActions: meta.AllActions,
+		Status:         "active",
+		ExpiresAt:      &expAt,
+	}
+	if err := db.CreateToken(expTok); err != nil {
+		t.Fatalf("create expired token: %v", err)
+	}
+
+	// Anonymous request (no credentials) on public-read bucket still succeeds.
+	anonW := do(t, h, "", http.MethodGet, "/pub-auth-bkt/hello.txt", "")
+	if anonW.Code != http.StatusOK || anonW.Body.String() != "public-secret" {
+		t.Fatalf("anonymous GET on public-read want 200, got %d: %s", anonW.Code, anonW.Body.String())
+	}
+
+	// Failed explicit credentials on public-read bucket MUST NOT degrade to 200
+	// and MUST NOT report "Authentication required".
+	badSigV4 := httptest.NewRequest(http.MethodGet, "/pub-auth-bkt/hello.txt", nil)
+	signSigV4HeaderRequest(t, badSigV4, tok.TokenID, "wrong-secret", "UNSIGNED-PAYLOAD", time.Now())
+
+	badCredCases := []struct {
+		name string
+		req  *http.Request
+	}{
+		{
+			name: "wrong bearer secret",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/pub-auth-bkt/hello.txt", nil)
+				r.Header.Set("Authorization", "Bearer "+tok.TokenID+":wrong")
+				return r
+			}(),
+		},
+		{
+			name: "unknown token",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/pub-auth-bkt/hello.txt", nil)
+				r.Header.Set("Authorization", "Bearer ghost:secret")
+				return r
+			}(),
+		},
+		{
+			name: "expired token",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/pub-auth-bkt/hello.txt", nil)
+				r.Header.Set("Authorization", authHeader(expTok, expSecret))
+				return r
+			}(),
+		},
+		{
+			name: "invalid SigV4 signature",
+			req:  badSigV4,
+		},
+	}
+
+	for _, tc := range badCredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, tc.req)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), "public-secret") {
+				t.Fatal("failed credentials leaked public-read object content")
+			}
+			if strings.Contains(w.Body.String(), "Authentication required") {
+				t.Fatalf("masked auth error with Authentication required: %s", w.Body.String())
+			}
+		})
+	}
+
+	// Direct withAuth + requireAuthBucket on invalid presigned SigV4 on public-read bucket.
+	badPresignTarget := presignedTarget(t, presignSpec{
+		accessKey: tok.TokenID,
+		secret:    "wrong-secret",
+		path:      "/pub-auth-bkt/hello.txt",
+	})
+	presignReq := presignedRequest(t, http.MethodGet, badPresignTarget, "", presignSpec{})
+	pw := httptest.NewRecorder()
+	h.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := h.requireAuthBucket(r, w, meta.ActionObjectGet, "pub-auth-bkt", "hello.txt"); ok {
+			w.WriteHeader(http.StatusOK)
+		}
+	})(pw, presignReq)
+	if pw.Code != http.StatusForbidden || strings.Contains(pw.Body.String(), "Authentication required") {
+		t.Fatalf("presigned failure via withAuth want 403 real error, got %d: %s", pw.Code, pw.Body.String())
+	}
+
+	// Signed payload > 32 MiB returns 400 MaxMessageLengthExceeded, not 403 Authentication required.
+	createBucketForTest(t, db, tok.AccountID, "priv-auth-bkt")
+	emptyHash := sha256.Sum256(nil)
+	oversizedReq := httptest.NewRequest(http.MethodPut, "/priv-auth-bkt/big.bin", nil)
+	oversizedReq.ContentLength = (32 << 20) + 1
+	signSigV4HeaderRequest(t, oversizedReq, tok.TokenID, secret, hex.EncodeToString(emptyHash[:]), time.Now())
+
+	ow := httptest.NewRecorder()
+	h.ServeHTTP(ow, oversizedReq)
+	if ow.Code != http.StatusBadRequest || !strings.Contains(ow.Body.String(), s3ErrMaxMessageLengthExceeded) {
+		t.Fatalf("oversized signed payload want 400 MaxMessageLengthExceeded, got %d: %s", ow.Code, ow.Body.String())
 	}
 }

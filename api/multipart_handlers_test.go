@@ -3,7 +3,9 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -377,5 +379,105 @@ func TestMultipartUploadPartRejectsOversizedPart(t *testing.T) {
 	w = env.serve(http.MethodPut, "/owner/image.bin?uploadId="+upload.UploadID+"&partNumber=1", []byte("1234"))
 	if w.Code != http.StatusOK {
 		t.Fatalf("part at limit: want 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestMultipartListParts_PaginationAndCreatedAt(t *testing.T) {
+	env := setupMultipartHTTPEnv(t)
+	bucket := env.createBucket(t, "owner")
+
+	uploadCreated := time.Date(2025, 1, 1, 10, 0, 0, 0, time.UTC)
+	upload := &meta.MultipartUpload{
+		UploadID:    uuid.New().String(),
+		BucketID:    bucket.ID,
+		ObjectKey:   "paged.bin",
+		ContentType: "application/octet-stream",
+		InitiatedBy: env.token.AccountID,
+		CreatedAt:   uploadCreated,
+		State:       "initiated",
+	}
+	if err := env.db.CreateMultipartUpload(upload); err != nil {
+		t.Fatalf("create upload: %v", err)
+	}
+
+	// Add parts out of order with distinct CreatedAt values, and part 5 with zero CreatedAt (fallback).
+	partTimes := map[int]time.Time{
+		3: uploadCreated.Add(3 * time.Minute),
+		1: uploadCreated.Add(1 * time.Minute),
+		4: uploadCreated.Add(4 * time.Minute),
+		2: uploadCreated.Add(2 * time.Minute),
+		5: {},
+	}
+	for _, pn := range []int{3, 1, 5, 4, 2} {
+		if err := env.db.AddMultipartPart(upload.UploadID, meta.MultipartPart{
+			PartNumber: pn,
+			Size:       int64(pn * 100),
+			ETag:       fmt.Sprintf("etag-%d", pn),
+			CreatedAt:  partTimes[pn],
+		}); err != nil {
+			t.Fatalf("add part %d: %v", pn, err)
+		}
+	}
+
+	// Page 1: max-parts=2
+	w1 := env.serve(http.MethodGet, "/owner/paged.bin?uploadId="+upload.UploadID+"&max-parts=2", nil)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("page 1 want 200, got %d: %s", w1.Code, w1.Body.String())
+	}
+	var p1 listPartsResult
+	if err := xml.Unmarshal(w1.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("unmarshal p1: %v", err)
+	}
+	if p1.MaxParts != 2 || p1.PartNumberMarker != 0 || !p1.IsTruncated || p1.NextPartNumberMarker != 2 {
+		t.Fatalf("unexpected p1 pagination: %+v", p1)
+	}
+	if len(p1.Parts) != 2 || p1.Parts[0].PartNumber != 1 || p1.Parts[1].PartNumber != 2 {
+		t.Fatalf("unexpected p1 parts: %+v", p1.Parts)
+	}
+	if p1.Parts[0].LastModified != formatS3Time(partTimes[1]) {
+		t.Fatalf("part 1 LastModified = %q, want %q", p1.Parts[0].LastModified, formatS3Time(partTimes[1]))
+	}
+
+	// Page 2: part-number-marker=2&max-parts=2
+	w2 := env.serve(http.MethodGet, "/owner/paged.bin?uploadId="+upload.UploadID+"&max-parts=2&part-number-marker=2", nil)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("page 2 want 200, got %d: %s", w2.Code, w2.Body.String())
+	}
+	var p2 listPartsResult
+	if err := xml.Unmarshal(w2.Body.Bytes(), &p2); err != nil {
+		t.Fatalf("unmarshal p2: %v", err)
+	}
+	if p2.PartNumberMarker != 2 || !p2.IsTruncated || p2.NextPartNumberMarker != 4 {
+		t.Fatalf("unexpected p2 pagination: %+v", p2)
+	}
+	if len(p2.Parts) != 2 || p2.Parts[0].PartNumber != 3 || p2.Parts[1].PartNumber != 4 {
+		t.Fatalf("unexpected p2 parts: %+v", p2.Parts)
+	}
+
+	// Page 3: part-number-marker=4&max-parts=2000 (clamped to 1000)
+	w3 := env.serve(http.MethodGet, "/owner/paged.bin?uploadId="+upload.UploadID+"&max-parts=2000&part-number-marker=4", nil)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("page 3 want 200, got %d: %s", w3.Code, w3.Body.String())
+	}
+	var p3 listPartsResult
+	if err := xml.Unmarshal(w3.Body.Bytes(), &p3); err != nil {
+		t.Fatalf("unmarshal p3: %v", err)
+	}
+	if p3.MaxParts != 1000 || p3.PartNumberMarker != 4 || p3.IsTruncated || p3.NextPartNumberMarker != 0 {
+		t.Fatalf("unexpected p3 pagination: %+v", p3)
+	}
+	if len(p3.Parts) != 1 || p3.Parts[0].PartNumber != 5 {
+		t.Fatalf("unexpected p3 parts: %+v", p3.Parts)
+	}
+	if p3.Parts[0].LastModified != formatS3Time(uploadCreated) {
+		t.Fatalf("part 5 fallback LastModified = %q, want %q", p3.Parts[0].LastModified, formatS3Time(uploadCreated))
+	}
+
+	// Invalid max-parts and part-number-marker return 400 InvalidArgument.
+	for _, query := range []string{"max-parts=0", "max-parts=-1", "max-parts=abc", "part-number-marker=-1", "part-number-marker=xyz"} {
+		bad := env.serve(http.MethodGet, "/owner/paged.bin?uploadId="+upload.UploadID+"&"+query, nil)
+		if bad.Code != http.StatusBadRequest || !strings.Contains(bad.Body.String(), S3ErrInvalidArgument) {
+			t.Fatalf("%s want 400 InvalidArgument, got %d: %s", query, bad.Code, bad.Body.String())
+		}
 	}
 }

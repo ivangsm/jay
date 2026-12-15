@@ -14,17 +14,22 @@ package ratelimit
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const defaultMaxBuckets = 65536
 
 // Config holds rate-limiter configuration.
 //
 // Rate is requests per second. If Rate <= 0 the limiter is disabled (Allow
 // always returns true). Burst is the maximum token-bucket capacity; if Burst
-// <= 0 it defaults to 2 * Rate.
+// <= 0 it defaults to 2 * Rate. MaxBuckets caps tracked keys to prevent
+// unbounded memory growth under key/IP floods (defaults to defaultMaxBuckets).
 type Config struct {
-	Rate  float64
-	Burst int
+	Rate       float64
+	Burst      int
+	MaxBuckets int
 }
 
 // Limiter is a token-bucket limiter keyed by an opaque caller-supplied string.
@@ -33,6 +38,8 @@ type Config struct {
 type Limiter struct {
 	config  Config
 	buckets sync.Map // key string → *bucket
+	count   atomic.Int64
+	evictMu sync.Mutex
 
 	stopCleanup chan struct{}
 	stopOnce    sync.Once
@@ -44,6 +51,7 @@ type bucket struct {
 	maxBurst float64
 	rate     float64
 	lastTime time.Time
+	evicted  bool
 }
 
 // New constructs a Limiter. If cfg.Rate <= 0 the returned limiter permits all
@@ -53,6 +61,9 @@ type bucket struct {
 func New(cfg Config) *Limiter {
 	if cfg.Burst <= 0 {
 		cfg.Burst = max(int(cfg.Rate*2), 1)
+	}
+	if cfg.MaxBuckets <= 0 {
+		cfg.MaxBuckets = defaultMaxBuckets
 	}
 	l := &Limiter{
 		config:      cfg,
@@ -76,27 +87,98 @@ func (l *Limiter) Allow(key string) bool {
 		return true
 	}
 
-	val, _ := l.buckets.LoadOrStore(key, &bucket{
+	now := time.Now()
+	for {
+		var b *bucket
+		if val, ok := l.buckets.Load(key); ok {
+			b = val.(*bucket)
+		} else {
+			b = l.loadOrCreateBucket(key, now)
+		}
+
+		b.mu.Lock()
+		if b.evicted {
+			b.mu.Unlock()
+			continue
+		}
+		elapsed := now.Sub(b.lastTime).Seconds()
+		if elapsed > 0 {
+			b.tokens = math.Min(b.maxBurst, b.tokens+elapsed*b.rate)
+			b.lastTime = now
+		}
+
+		allowed := b.tokens >= 1
+		if allowed {
+			b.tokens--
+		}
+		b.mu.Unlock()
+		return allowed
+	}
+}
+
+func (l *Limiter) loadOrCreateBucket(key string, now time.Time) *bucket {
+	l.evictMu.Lock()
+	defer l.evictMu.Unlock()
+
+	if val, ok := l.buckets.Load(key); ok {
+		return val.(*bucket)
+	}
+	if l.count.Load() >= int64(l.config.MaxBuckets) {
+		l.evictLocked(now)
+	}
+
+	candidate := &bucket{
 		tokens:   float64(l.config.Burst),
 		maxBurst: float64(l.config.Burst),
 		rate:     l.config.Rate,
-		lastTime: time.Now(),
-	})
-	b := val.(*bucket)
+		lastTime: now,
+	}
+	val, loaded := l.buckets.LoadOrStore(key, candidate)
+	if !loaded {
+		l.count.Add(1)
+	}
+	return val.(*bucket)
+}
 
+func (l *Limiter) deleteBucket(key any, b *bucket) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	now := time.Now()
-	elapsed := now.Sub(b.lastTime).Seconds()
-	b.tokens = math.Min(b.maxBurst, b.tokens+elapsed*b.rate)
-	b.lastTime = now
-
-	if b.tokens < 1 {
+	if b.evicted {
 		return false
 	}
-	b.tokens--
-	return true
+	if l.buckets.CompareAndDelete(key, b) {
+		b.evicted = true
+		l.count.Add(-1)
+		return true
+	}
+	return false
+}
+
+func (l *Limiter) evictLocked(now time.Time) {
+	cutoff := now.Add(-1 * time.Hour)
+	l.buckets.Range(func(key, value any) bool {
+		b := value.(*bucket)
+		b.mu.Lock()
+		idle := !b.evicted && b.lastTime.Before(cutoff)
+		if idle && l.buckets.CompareAndDelete(key, b) {
+			b.evicted = true
+			l.count.Add(-1)
+		}
+		b.mu.Unlock()
+		return true
+	})
+
+	if l.count.Load() < int64(l.config.MaxBuckets) {
+		return
+	}
+
+	l.buckets.Range(func(key, value any) bool {
+		if l.count.Load() < int64(l.config.MaxBuckets) {
+			return false
+		}
+		l.deleteBucket(key, value.(*bucket))
+		return l.count.Load() >= int64(l.config.MaxBuckets)
+	})
 }
 
 // RetryAfterSeconds returns a hint (in whole seconds) for the Retry-After
@@ -139,11 +221,12 @@ func (l *Limiter) cleanupLoop() {
 			l.buckets.Range(func(key, value any) bool {
 				b := value.(*bucket)
 				b.mu.Lock()
-				idle := b.lastTime.Before(cutoff)
-				b.mu.Unlock()
-				if idle {
-					l.buckets.Delete(key)
+				idle := !b.evicted && b.lastTime.Before(cutoff)
+				if idle && l.buckets.CompareAndDelete(key, b) {
+					b.evicted = true
+					l.count.Add(-1)
 				}
+				b.mu.Unlock()
 				return true
 			})
 		}

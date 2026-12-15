@@ -702,3 +702,103 @@ func TestPresignQuery_MintedByJay_IsAcceptedByJay(t *testing.T) {
 		t.Fatalf("body = %q", w.Body.String())
 	}
 }
+
+func TestPresignedSigV4_PutCopySourceHijack_Rejected(t *testing.T) {
+	h, db, tok, secret := presignSetup(t)
+	createBucketForTest(t, db, tok.AccountID, "dst")
+	createBucketForTest(t, db, tok.AccountID, "private")
+	putObjectForTest(t, h, tok, secret, "private", "secret", "top-secret-bytes")
+
+	// Sign a presigned PUT /dst/key covering only host (standard presigned PUT).
+	spec := presignSpec{
+		accessKey: tok.TokenID,
+		secret:    secret,
+		method:    http.MethodPut,
+		path:      "/dst/key",
+	}
+	req := presignedRequest(t, http.MethodPut, presignedTarget(t, spec), "", spec)
+	// Attacker injects x-amz-copy-source to hijack PutObject into CopyObject.
+	req.Header.Set("x-amz-copy-source", "/private/secret")
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "<Code>AccessDenied</Code>") {
+		t.Fatalf("want AccessDenied code, got: %s", w.Body.String())
+	}
+	if _, _, err := db.GetBucketAndObject("dst", "key"); err == nil {
+		t.Fatal("hijacked presigned PUT created /dst/key")
+	}
+}
+
+func TestPresignedSigV4_PutSensitiveHeadersNotSigned_Rejected(t *testing.T) {
+	headers := map[string]string{
+		"x-amz-copy-source-range":    "bytes=0-3",
+		"x-amz-metadata-directive":   "REPLACE",
+		"x-amz-copy-source-if-match": "\"deadbeef\"",
+	}
+	for name, val := range headers {
+		t.Run(name, func(t *testing.T) {
+			h, db, tok, secret := presignSetup(t)
+			createBucketForTest(t, db, tok.AccountID, "dst")
+
+			spec := presignSpec{
+				accessKey: tok.TokenID,
+				secret:    secret,
+				method:    http.MethodPut,
+				path:      "/dst/key",
+			}
+			req := presignedRequest(t, http.MethodPut, presignedTarget(t, spec), "body", spec)
+			req.Header.Set(name, val)
+
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+			}
+			if _, _, err := db.GetBucketAndObject("dst", "key"); err == nil {
+				t.Fatalf("unsigned %s created /dst/key", name)
+			}
+		})
+	}
+}
+
+func TestPresignedSigV4_PutCopySourceSigned_AcceptedAndTamperRejected(t *testing.T) {
+	h, db, tok, secret := presignSetup(t)
+	createBucketForTest(t, db, tok.AccountID, "dst")
+	createBucketForTest(t, db, tok.AccountID, "private")
+	putObjectForTest(t, h, tok, secret, "private", "secret", "copied-bytes")
+
+	spec := presignSpec{
+		accessKey:          tok.TokenID,
+		secret:             secret,
+		method:             http.MethodPut,
+		path:               "/dst/copied",
+		extraSignedHeaders: []string{"x-amz-copy-source"},
+		headerValues:       map[string]string{"x-amz-copy-source": "/private/secret"},
+	}
+	target := presignedTarget(t, spec)
+
+	// Valid signed copy succeeds.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, presignedRequest(t, http.MethodPut, target, "", spec))
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if _, _, err := db.GetBucketAndObject("dst", "copied"); err != nil {
+		t.Fatalf("expected /dst/copied to be created: %v", err)
+	}
+
+	// Tampering with the signed x-amz-copy-source value fails with 403.
+	tampered := presignedRequest(t, http.MethodPut, target, "", spec)
+	tampered.Header.Set("x-amz-copy-source", "/presign-bucket/hello.txt")
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, tampered)
+	if w2.Code != http.StatusForbidden {
+		t.Fatalf("tampered copy source want 403, got %d: %s", w2.Code, w2.Body.String())
+	}
+}

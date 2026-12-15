@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/md5"
 	"encoding/hex"
 	jsonv2 "encoding/json/v2"
@@ -8,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,11 +22,34 @@ import (
 	"github.com/ivangsm/jay/internal/jsonx"
 	"github.com/ivangsm/jay/internal/objops"
 	"github.com/ivangsm/jay/meta"
+	"github.com/ivangsm/jay/store"
 )
 
-// s3ErrInvalidPart is returned by CompleteMultipartUpload when a part listed by
-// the client is unknown or its ETag does not match the stored one.
-const s3ErrInvalidPart = "InvalidPart"
+const (
+	// s3ErrInvalidPart is returned by CompleteMultipartUpload when a part listed by
+	// the client is unknown or its ETag does not match the stored one.
+	s3ErrInvalidPart = "InvalidPart"
+	// s3ErrOperationAborted is returned when CompleteMultipartUpload races with
+	// another concurrent completion on the same uploadID.
+	s3ErrOperationAborted = "OperationAborted"
+	// maxCompleteXMLBody caps the CompleteMultipartUpload XML body size at 4 MiB.
+	maxCompleteXMLBody = 4 << 20
+	// defaultMaxParts is the default and maximum page size for ListParts.
+	defaultMaxParts = 1000
+)
+
+type listPartsResult struct {
+	XMLName              xml.Name `xml:"ListPartsResult"`
+	XMLNS                string   `xml:"xmlns,attr"`
+	Bucket               string   `xml:"Bucket"`
+	Key                  string   `xml:"Key"`
+	UploadID             string   `xml:"UploadId"`
+	PartNumberMarker     int      `xml:"PartNumberMarker"`
+	NextPartNumberMarker int      `xml:"NextPartNumberMarker"`
+	MaxParts             int      `xml:"MaxParts"`
+	IsTruncated          bool     `xml:"IsTruncated"`
+	Parts                []S3Part `xml:"Part"`
+}
 
 // normalizeETag strips the surrounding quotes (and any surrounding whitespace)
 // clients wrap ETags in, so a client-supplied `"abc"` compares equal to the
@@ -138,14 +165,17 @@ func (h *Handler) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Req
 		initiatedBy = token.AccountID
 	}
 
+	userMeta := extractUserMetadataHeaders(r.Header)
+
 	upload := &meta.MultipartUpload{
-		UploadID:    uploadID,
-		BucketID:    bucket.ID,
-		ObjectKey:   objectKey,
-		ContentType: contentType,
-		InitiatedBy: initiatedBy,
-		CreatedAt:   time.Now().UTC(),
-		State:       "initiated",
+		UploadID:        uploadID,
+		BucketID:        bucket.ID,
+		ObjectKey:       objectKey,
+		ContentType:     contentType,
+		MetadataHeaders: userMeta,
+		InitiatedBy:     initiatedBy,
+		CreatedAt:       time.Now().UTC(),
+		State:           "initiated",
 	}
 
 	if err := h.db.CreateMultipartUpload(upload); err != nil {
@@ -175,6 +205,12 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 	}
 
 	resource := "/" + bucketName + "/" + objectKey
+	if strings.TrimSpace(r.Header.Get("X-Amz-Copy-Source")) != "" {
+		writeS3Error(w, r, http.StatusNotImplemented, S3ErrNotImplemented,
+			"UploadPartCopy is not implemented", resource)
+		return
+	}
+
 	verifier, ok := h.checksumVerifierFor(w, r, resource)
 	if !ok {
 		return
@@ -183,7 +219,7 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 	partNumberStr := r.URL.Query().Get("partNumber")
 	partNumber, err := strconv.Atoi(partNumberStr)
 	if err != nil || partNumber < 1 || partNumber > 10000 {
-		writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Invalid part number", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Invalid part number", resource)
 		return
 	}
 
@@ -196,12 +232,22 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 	}
 
 	if token == nil || upload.InitiatedBy != token.AccountID {
-		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", resource)
 		return
 	}
 
-	if upload.State != "initiated" {
-		writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Upload is not active", "/"+bucketName+"/"+objectKey)
+	if upload.State != "initiated" && upload.State != "active" {
+		writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Upload is not active", resource)
+		return
+	}
+
+	// Reject oversized parts before reading the body when Content-Length is known.
+	maxSize := h.objops.MaxObjectSize()
+	if maxSize > 0 && r.ContentLength > maxSize {
+		h.log.Warn("upload part content-length exceeds max size",
+			"upload", uploadID, "part", partNumber, "content_length", r.ContentLength, "max", maxSize)
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrEntityTooLarge,
+			"Your proposed upload exceeds the maximum allowed object size", resource)
 		return
 	}
 
@@ -209,7 +255,6 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 	// part — otherwise multipart would be a trivial bypass of the size limit.
 	// Read at most max+1 bytes so we can tell "at the limit" from "over it".
 	var src io.Reader = r.Body
-	maxSize := h.objops.MaxObjectSize()
 	if maxSize > 0 {
 		src = io.LimitReader(r.Body, maxSize+1)
 	}
@@ -229,7 +274,8 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 		return verifier.Verify(sha256Hex, hex.EncodeToString(md5Hash.Sum(nil)))
 	}
 
-	checksum, size, locationRef, err := h.store.WritePartVerified(uploadID, partNumber, body, verify)
+	partToken := uuid.New().String()
+	checksum, size, locationRef, err := h.store.WritePartVersionedVerified(uploadID, partNumber, partToken, body, verify)
 	if err != nil {
 		var chunkedErr *auth.ChunkedBodyError
 		switch {
@@ -266,17 +312,36 @@ func (h *Handler) handleUploadPart(w http.ResponseWriter, r *http.Request, bucke
 		ETag:           etag,
 		ChecksumSHA256: checksum,
 		LocationRef:    locationRef,
+		Token:          partToken,
 		CreatedAt:      time.Now().UTC(),
 	}
 
-	if err := h.db.AddMultipartPart(uploadID, part); err != nil {
+	replacedToken, replaced, err := h.db.AddMultipartPartReplacing(uploadID, part)
+	if err != nil {
 		h.store.Cleanup(locationRef)
+		if errors.Is(err, meta.ErrUploadNotFound) {
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "Upload not found", resource)
+			return
+		}
+		if errors.Is(err, meta.ErrUploadNotActive) {
+			writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Upload is not active", resource)
+			return
+		}
 		h.log.Error("add part meta", "err", err, "upload", uploadID, "part", partNumber)
-		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to register part", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to register part", resource)
 		return
 	}
 
+	if replaced && replacedToken != "" && replacedToken != partToken {
+		if oldLoc, locErr := store.PartPathVersioned(uploadID, partNumber, replacedToken); locErr == nil {
+			if delErr := h.store.DeleteObject(oldLoc); delErr != nil {
+				h.log.Warn("cleanup replaced part", "err", delErr, "upload", uploadID, "part", partNumber, "location", oldLoc)
+			}
+		}
+	}
+
 	w.Header().Set("ETag", formatETag(etag))
+	setChecksumHeader(w, checksum)
 	setDeclaredChecksumHeader(w, verifier)
 	w.WriteHeader(http.StatusOK)
 }
@@ -288,6 +353,8 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	resource := "/" + bucketName + "/" + objectKey
+
 	// multipartUploadForRequest already loaded the upload record — reuse it
 	// instead of issuing a second GetMultipartUpload for the ownership check.
 	bucket, existing, ok := h.multipartUploadForRequest(w, r, bucketName, objectKey, uploadID)
@@ -298,7 +365,7 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		return
 	}
 	if token == nil || existing.InitiatedBy != token.AccountID {
-		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", resource)
 		return
 	}
 
@@ -313,86 +380,173 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		}
 		writeS3Error(w, r, http.StatusNotImplemented, S3ErrNotImplemented,
 			"Whole-object checksum verification on CompleteMultipartUpload is not implemented; "+
-				"jay verifies each part instead", "/"+bucketName+"/"+objectKey)
+				"jay verifies each part instead", resource)
 		return
+	}
+
+	if r.ContentLength > maxCompleteXMLBody {
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrMalformedXML,
+			"CompleteMultipartUpload request body exceeds maximum allowed size", resource)
+		return
+	}
+
+	var xmlBody []byte
+	if r.Body != nil {
+		var err error
+		xmlBody, err = io.ReadAll(io.LimitReader(r.Body, maxCompleteXMLBody+1))
+		if err != nil {
+			writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Invalid request body", resource)
+			return
+		}
+		if len(xmlBody) > maxCompleteXMLBody {
+			writeS3Error(w, r, http.StatusBadRequest, s3ErrMalformedXML,
+				"CompleteMultipartUpload request body exceeds maximum allowed size", resource)
+			return
+		}
 	}
 
 	// Parse request body
 	var input CompleteMultipartUploadInput
-	if err := xml.NewDecoder(r.Body).Decode(&input); err != nil {
-		writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument, "Invalid request body", "/"+bucketName+"/"+objectKey)
+	if err := xml.NewDecoder(bytes.NewReader(xmlBody)).Decode(&input); err != nil {
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrMalformedXML,
+			"The XML you provided was not well-formed or did not validate against our published schema", resource)
 		return
+	}
+
+	upload, storedParts, err := h.db.BeginCompleteMultipartUpload(uploadID)
+	if err != nil {
+		switch {
+		case errors.Is(err, meta.ErrUploadNotFound):
+			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "Upload not found", resource)
+		case errors.Is(err, meta.ErrUploadNotActive):
+			writeS3Error(w, r, http.StatusConflict, s3ErrOperationAborted,
+				"Upload is already completing or no longer active", resource)
+		default:
+			h.log.Error("begin complete multipart", "err", err, "upload", uploadID)
+			writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to complete upload", resource)
+		}
+		return
+	}
+
+	abortCompleting := func() {
+		if abortErr := h.db.AbortCompletingMultipartUpload(uploadID); abortErr != nil {
+			h.log.Warn("abort completing multipart upload", "err", abortErr, "upload_id", uploadID)
+		}
 	}
 
 	// S3 validates that the ETag the client reports for each part matches the
 	// one the server stored, and answers InvalidPart on mismatch. An empty
 	// client ETag is tolerated (some minimal clients omit it).
-	storedETags := make(map[int]string, len(existing.Parts))
-	for _, p := range existing.Parts {
-		storedETags[p.PartNumber] = p.ETag
+	storedByNum := make(map[int]meta.MultipartPart, len(storedParts))
+	for _, p := range storedParts {
+		storedByNum[p.PartNumber] = p
 	}
 
-	partNumbers := make([]int, len(input.Parts))
-	for i, p := range input.Parts {
-		partNumbers[i] = p.PartNumber
-		if normalizeETag(p.ETag) == "" {
-			continue
-		}
-		stored, found := storedETags[p.PartNumber]
-		if !found || !strings.EqualFold(normalizeETag(p.ETag), stored) {
+	seenPart := make(map[int]bool, len(input.Parts))
+	finalParts := make([]meta.MultipartPart, 0, len(input.Parts))
+	for _, p := range input.Parts {
+		if p.PartNumber < 1 || p.PartNumber > meta.MaxMultipartParts {
+			abortCompleting()
 			writeS3Error(w, r, http.StatusBadRequest, s3ErrInvalidPart,
-				"One or more of the specified parts could not be found or the ETag did not match",
-				"/"+bucketName+"/"+objectKey)
+				"One or more of the specified parts could not be found or the ETag did not match", resource)
 			return
+		}
+		stored, found := storedByNum[p.PartNumber]
+		if !found {
+			abortCompleting()
+			writeS3Error(w, r, http.StatusBadRequest, s3ErrInvalidPart,
+				"One or more of the specified parts could not be found or the ETag did not match", resource)
+			return
+		}
+		if clientETag := normalizeETag(p.ETag); clientETag != "" && !strings.EqualFold(clientETag, stored.ETag) {
+			abortCompleting()
+			writeS3Error(w, r, http.StatusBadRequest, s3ErrInvalidPart,
+				"One or more of the specified parts could not be found or the ETag did not match", resource)
+			return
+		}
+		if !seenPart[p.PartNumber] {
+			seenPart[p.PartNumber] = true
+			finalParts = append(finalParts, stored)
 		}
 	}
+	slices.SortFunc(finalParts, func(a, b meta.MultipartPart) int {
+		return cmp.Compare(a.PartNumber, b.PartNumber)
+	})
 
-	upload, err := h.db.CompleteMultipartUpload(uploadID, partNumbers)
-	if err != nil {
-		if errors.Is(err, meta.ErrUploadNotFound) {
-			writeS3Error(w, r, http.StatusNotFound, "NoSuchUpload", "Upload not found", "/"+bucketName+"/"+objectKey)
+	maxSize := h.objops.MaxObjectSize()
+	var totalSize int64
+	for _, p := range finalParts {
+		if p.Size < 0 || totalSize > math.MaxInt64-p.Size {
+			abortCompleting()
+			writeS3Error(w, r, http.StatusBadRequest, s3ErrEntityTooLarge,
+				"Your proposed upload exceeds the maximum allowed object size", resource)
 			return
 		}
-		h.log.Error("complete multipart", "err", err, "upload", uploadID)
-		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to complete upload", "/"+bucketName+"/"+objectKey)
+		totalSize += p.Size
+	}
+	if maxSize > 0 && totalSize > maxSize {
+		abortCompleting()
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrEntityTooLarge,
+			"Your proposed upload exceeds the maximum allowed object size", resource)
 		return
 	}
 
-	// Assemble parts into final object
+	// Assemble parts into final object using versioned part paths when a token is present.
 	objectID := uuid.New().String()
-	var partLocations []string
-	for _, p := range upload.Parts {
-		partLocations = append(partLocations, p.LocationRef)
+	partLocations := make([]string, len(finalParts))
+	for i, p := range finalParts {
+		if p.Token != "" {
+			loc, locErr := store.PartPathVersioned(uploadID, p.PartNumber, p.Token)
+			if locErr != nil {
+				abortCompleting()
+				h.log.Error("invalid versioned part path", "err", locErr, "upload", uploadID, "part", p.PartNumber)
+				writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to assemble object", resource)
+				return
+			}
+			partLocations[i] = loc
+		} else {
+			partLocations[i] = p.LocationRef
+		}
 	}
 
 	checksum, size, locationRef, err := h.store.AssembleParts(bucket.ID, objectID, partLocations)
 	if err != nil {
+		abortCompleting()
 		h.log.Error("assemble parts", "err", err, "upload", uploadID)
-		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to assemble object", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to assemble object", resource)
+		return
+	}
+	if maxSize > 0 && size > maxSize {
+		h.store.Cleanup(locationRef)
+		abortCompleting()
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrEntityTooLarge,
+			"Your proposed upload exceeds the maximum allowed object size", resource)
 		return
 	}
 
 	// Compute multipart ETag: md5 of concatenated part md5s + "-N"
-	etag := computeMultipartETag(upload.Parts)
+	etag := computeMultipartETag(finalParts)
 
 	obj := &meta.Object{
-		BucketID:       bucket.ID,
-		Key:            objectKey,
-		ObjectID:       objectID,
-		State:          "active",
-		SizeBytes:      size,
-		ContentType:    upload.ContentType,
-		ETag:           etag,
-		ChecksumSHA256: checksum,
-		LocationRef:    locationRef,
-		CreatedAt:      time.Now().UTC(),
+		BucketID:        bucket.ID,
+		Key:             objectKey,
+		ObjectID:        objectID,
+		State:           "active",
+		SizeBytes:       size,
+		ContentType:     upload.ContentType,
+		ETag:            etag,
+		ChecksumSHA256:  checksum,
+		LocationRef:     locationRef,
+		CreatedAt:       time.Now().UTC(),
+		MetadataHeaders: upload.MetadataHeaders,
 	}
 
 	prev, err := h.db.PutObjectMeta(obj)
 	if err != nil {
 		h.store.Cleanup(locationRef)
+		abortCompleting()
 		h.log.Error("put object meta", "err", err, "upload", uploadID)
-		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to store metadata", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to store metadata", resource)
 		return
 	}
 
@@ -415,9 +569,14 @@ func (h *Handler) handleCompleteMultipartUpload(w http.ResponseWriter, r *http.R
 				"err", err, "upload_id", uploadID, "bucket", bucketName, "key", objectKey)
 		} else {
 			h.log.Error("mark multipart completed", "err", err, "upload_id", uploadID)
-			writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to finalize upload", "/"+bucketName+"/"+objectKey)
+			writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError, "Failed to finalize upload", resource)
 			return
 		}
+	}
+
+	if h.metrics != nil {
+		h.metrics.PutObjectTotal.Add(1)
+		h.metrics.BytesUploaded.Add(size)
 	}
 
 	// Cleanup parts (best-effort)
@@ -488,6 +647,31 @@ func (h *Handler) handleListParts(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
+	resource := "/" + bucketName + "/" + objectKey
+	q := r.URL.Query()
+
+	maxParts := defaultMaxParts
+	if raw := q.Get("max-parts"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument,
+				"Invalid max-parts", resource)
+			return
+		}
+		maxParts = min(n, defaultMaxParts)
+	}
+
+	partNumberMarker := 0
+	if raw := q.Get("part-number-marker"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument,
+				"Invalid part-number-marker", resource)
+			return
+		}
+		partNumberMarker = n
+	}
+
 	bucket, upload, ok := h.multipartUploadForRequest(w, r, bucketName, objectKey, uploadID)
 	if !ok {
 		return
@@ -496,24 +680,45 @@ func (h *Handler) handleListParts(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 	if token == nil || upload.InitiatedBy != token.AccountID {
-		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", "/"+bucketName+"/"+objectKey)
+		writeS3Error(w, r, http.StatusForbidden, S3ErrAccessDenied, "Access denied", resource)
 		return
 	}
 
-	result := ListPartsResult{
-		XMLNS:    s3Namespace,
-		Bucket:   bucketName,
-		Key:      objectKey,
-		UploadID: uploadID,
+	sorted := slices.Clone(upload.Parts)
+	slices.SortFunc(sorted, func(a, b meta.MultipartPart) int {
+		return cmp.Compare(a.PartNumber, b.PartNumber)
+	})
+
+	result := listPartsResult{
+		XMLNS:            s3Namespace,
+		Bucket:           bucketName,
+		Key:              objectKey,
+		UploadID:         uploadID,
+		PartNumberMarker: partNumberMarker,
+		MaxParts:         maxParts,
 	}
 
-	for _, p := range upload.Parts {
+	for _, p := range sorted {
+		if p.PartNumber <= partNumberMarker {
+			continue
+		}
+		if len(result.Parts) >= maxParts {
+			result.IsTruncated = true
+			break
+		}
+		createdAt := p.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = upload.CreatedAt
+		}
 		result.Parts = append(result.Parts, S3Part{
 			PartNumber:   p.PartNumber,
-			LastModified: formatS3Time(upload.CreatedAt),
+			LastModified: formatS3Time(createdAt),
 			ETag:         formatETag(p.ETag),
 			Size:         p.Size,
 		})
+	}
+	if result.IsTruncated && len(result.Parts) > 0 {
+		result.NextPartNumberMarker = result.Parts[len(result.Parts)-1].PartNumber
 	}
 
 	writeXML(w, r, http.StatusOK, result)
@@ -526,4 +731,23 @@ func computeMultipartETag(parts []meta.MultipartPart) string {
 		h.Write(partMD5)
 	}
 	return fmt.Sprintf("%s-%d", hex.EncodeToString(h.Sum(nil)), len(parts))
+}
+
+// extractUserMetadataHeaders collects and sanitizes x-amz-meta-* headers from
+// an HTTP request so stored user metadata matches PutObject behavior.
+func extractUserMetadataHeaders(headers http.Header) map[string]string {
+	var userMeta map[string]string
+	for k, v := range headers {
+		lk := strings.ToLower(k)
+		if !strings.HasPrefix(lk, "x-amz-meta-") || len(v) == 0 {
+			continue
+		}
+		if sk, ok := sanitizeHeaderKey(lk); ok && strings.HasPrefix(sk, "x-amz-meta-") {
+			if userMeta == nil {
+				userMeta = make(map[string]string)
+			}
+			userMeta[sk] = sanitizeHeaderValue(v[0])
+		}
+	}
+	return userMeta
 }

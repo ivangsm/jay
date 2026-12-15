@@ -37,9 +37,46 @@ var presignedMetaParams = map[string]bool{
 // X-Jay-Signature=HMAC-SHA256(signing_secret, token_id + "\n" + method + "\n" + path + "\n" + query + "\n" + expires)
 
 func computeSignature(signingSecret, tokenID, method, path, query, expires string) string {
+	return computeSignatureWithHeaders(signingSecret, tokenID, method, path, query, expires, "")
+}
+
+func computeSignatureWithHeaders(signingSecret, tokenID, method, path, query, expires, headerBinding string) string {
 	mac := hmac.New(sha256.New, []byte(signingSecret))
-	mac.Write([]byte(tokenID + "\n" + method + "\n" + path + "\n" + query + "\n" + expires))
+	mac.Write([]byte(tokenID + "\n" + method + "\n" + path + "\n" + query + "\n" + expires + headerBinding))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// presignedHeaderBinding returns canonical header lines for sensitive copy and
+// metadata-directive headers when any are present and non-empty on r. When none
+// are set, it returns "" so existing X-Jay-* signatures without these headers
+// remain byte-for-byte identical.
+func presignedHeaderBinding(r *http.Request) string {
+	var names []string
+	seen := make(map[string]struct{})
+	for k := range r.Header {
+		lk := strings.ToLower(k)
+		if lk == "x-amz-metadata-directive" || strings.HasPrefix(lk, "x-amz-copy-") {
+			if _, ok := seen[lk]; ok {
+				continue
+			}
+			if r.Header.Get(k) != "" {
+				seen[lk] = struct{}{}
+				names = append(names, lk)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, name := range names {
+		b.WriteByte('\n')
+		b.WriteString(name)
+		b.WriteByte(':')
+		b.WriteString(r.Header.Get(name))
+	}
+	return b.String()
 }
 
 // canonicalQuery builds a sorted query string from the given url.Values,
@@ -108,7 +145,7 @@ func PresignRequest(r *http.Request, signingSecret, tokenID string, ttl time.Dur
 	}
 
 	expires := strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)
-	sig := computeSignature(signingSecret, tokenID, r.Method, r.URL.Path, canonicalQuery(q), expires)
+	sig := computeSignatureWithHeaders(signingSecret, tokenID, r.Method, r.URL.Path, canonicalQuery(q), expires, presignedHeaderBinding(r))
 	q.Set("X-Jay-Token", tokenID)
 	q.Set("X-Jay-Expires", expires)
 	q.Set("X-Jay-Signature", sig)
@@ -131,17 +168,18 @@ func validatePresignedRequest(r *http.Request, signingSecret string, au *auth.Au
 	if err != nil {
 		return nil, errors.New("invalid expires value")
 	}
-	if time.Now().Unix() > expiresUnix {
+	nowUnix := time.Now().Unix()
+	if nowUnix > expiresUnix {
 		return nil, errors.New("presigned URL has expired")
 	}
-	maxExpiry := time.Now().Unix() + int64((7 * 24 * time.Hour).Seconds())
-	if expiresUnix > maxExpiry {
+	if expiresUnix-nowUnix > int64(auth.MaxPresignExpiry/time.Second) {
 		return nil, errors.New("presigned URL expiry exceeds maximum of 7 days")
 	}
 
-	// Verify HMAC — include canonical query (excluding meta params) in signature
+	// Verify HMAC — include canonical query (excluding meta params) and any
+	// sensitive copy/operation headers in signature
 	cq := canonicalQuery(q)
-	expected := computeSignature(signingSecret, tokenID, r.Method, r.URL.Path, cq, expiresStr)
+	expected := computeSignatureWithHeaders(signingSecret, tokenID, r.Method, r.URL.Path, cq, expiresStr, presignedHeaderBinding(r))
 	if !hmac.Equal([]byte(signature), []byte(expected)) {
 		return nil, errors.New("invalid signature")
 	}

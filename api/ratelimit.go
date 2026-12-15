@@ -87,8 +87,10 @@ func writeRateLimited(w http.ResponseWriter, r *http.Request, retryAfter int) {
 // policies.
 //
 // When trustProxyHeaders is true, XFF is honoured only when the direct peer
-// is loopback or RFC1918 private. Set JAY_TRUST_PROXY_HEADERS=1 only when a
-// reverse proxy you control fronts jay.
+// is loopback or RFC1918 private, taking the rightmost valid untrusted IP (or
+// rightmost valid IP if every hop is a trusted proxy) so a client cannot spoof
+// the leftmost entry. Set JAY_TRUST_PROXY_HEADERS=1 only when a reverse proxy
+// you control fronts jay.
 //
 //nolint:revive // trustProxyHeaders is deployment config, not a behaviour flag
 func clientIP(r *http.Request, trustProxyHeaders bool) string {
@@ -100,12 +102,24 @@ func clientIP(r *http.Request, trustProxyHeaders bool) string {
 		return host
 	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" && isTrustedProxy(host) {
-		// Leftmost non-empty token is the original client IP.
-		for part := range strings.SplitSeq(xff, ",") {
-			ip := strings.TrimSpace(part)
-			if ip != "" {
-				return ip
+		parts := strings.Split(xff, ",")
+		var rightmostValid string
+		for i := len(parts) - 1; i >= 0; i-- {
+			ipStr := strings.TrimSpace(parts[i])
+			parsed := net.ParseIP(ipStr)
+			if parsed == nil {
+				continue
 			}
+			normalized := parsed.String()
+			if rightmostValid == "" {
+				rightmostValid = normalized
+			}
+			if !isTrustedProxy(normalized) {
+				return normalized
+			}
+		}
+		if rightmostValid != "" {
+			return rightmostValid
 		}
 	}
 	return host

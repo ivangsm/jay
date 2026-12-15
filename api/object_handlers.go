@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -91,14 +92,23 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
+	maxSize := h.objops.MaxObjectSize()
+	if maxSize > 0 && r.ContentLength >= 0 && r.ContentLength > maxSize {
+		writeS3Error(w, r, http.StatusBadRequest, s3ErrEntityTooLarge,
+			"Your proposed upload exceeds the maximum allowed object size", resource)
+		return
+	}
+
 	// Collect user metadata (x-amz-meta-*) from the request headers. Keys are
-	// already lower-cased by the map iteration; we sanitize values to strip
-	// CR/LF so they can't inject further headers on echo-back.
+	// already lower-cased and validated/sanitized to strip CR/LF/NUL/control chars
+	// so they can't inject further headers on echo-back.
 	userMeta := make(map[string]string)
 	for k, v := range r.Header {
 		lk := strings.ToLower(k)
 		if strings.HasPrefix(lk, "x-amz-meta-") && len(v) > 0 {
-			userMeta[lk] = sanitizeHeaderValue(v[0])
+			if sk, ok := sanitizeHeaderKey(lk); ok && strings.HasPrefix(sk, "x-amz-meta-") {
+				userMeta[sk] = sanitizeHeaderValue(v[0])
+			}
 		}
 	}
 
@@ -154,7 +164,8 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 
 	// HEAD-style metadata resolution first — we need Size/ContentType before
 	// we can set the headers and decide if this is a Range request.
-	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, h.buildIdentityWithBucket(r, meta.ActionObjectGet, bucket))
+	identity := h.buildIdentityWithBucket(r, meta.ActionObjectGet, bucket)
+	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, identity)
 	if err != nil {
 		if h.mapObjopsErr(w, r, err, bucketName, objectKey) {
 			return
@@ -166,7 +177,25 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 
 	f, err := h.objops.OpenObjectFile(obj)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		obj, err = h.objops.HeadObject(r.Context(), token, bucketName, objectKey, identity)
+		if err != nil {
+			if h.mapObjopsErr(w, r, err, bucketName, objectKey) {
+				return
+			}
+			h.log.Error("get object meta", "err", err, "bucket", bucketName, "key", objectKey)
+			writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError,
+				"Internal error", "/"+bucketName+"/"+objectKey)
+			return
+		}
+		f, err = h.objops.OpenObjectFile(obj)
+	}
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeS3Error(w, r, http.StatusNotFound, S3ErrNoSuchKey,
+				"Object not found", "/"+bucketName+"/"+objectKey)
+			return
+		}
 		h.log.Error("read object", "err", err, "location", obj.LocationRef)
 		writeS3Error(w, r, http.StatusInternalServerError, S3ErrInternalError,
 			"Failed to read object", "/"+bucketName+"/"+objectKey)
@@ -174,14 +203,12 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 	defer func() { _ = f.Close() }()
 
-	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("Content-Type", sanitizeHeaderValue(obj.ContentType))
 	w.Header().Set("ETag", formatETag(obj.ETag))
 	w.Header().Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
 
-	for k, v := range obj.MetadataHeaders {
-		w.Header().Set(k, v)
-	}
+	writeUserMetadataHeaders(w, obj.MetadataHeaders)
 
 	if h.metrics != nil {
 		h.metrics.GetObjectTotal.Add(1)
@@ -205,11 +232,12 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, obj.SizeBytes))
-		if h.metrics != nil {
-			h.metrics.BytesDownloaded.Add(length)
-		}
 		w.WriteHeader(http.StatusPartialContent)
-		if _, err := io.CopyN(w, f, length); err != nil {
+		n, err := io.CopyN(w, f, length)
+		if h.metrics != nil && n > 0 {
+			h.metrics.BytesDownloaded.Add(n)
+		}
+		if err != nil {
 			h.log.Warn("send object range", "err", err, "bucket", bucketName, "key", objectKey)
 		}
 		return
@@ -221,14 +249,14 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	// against the full-object digest would reject a correct transfer.
 	setChecksumHeader(w, obj.ChecksumSHA256)
 
-	if h.metrics != nil {
-		h.metrics.BytesDownloaded.Add(obj.SizeBytes)
-	}
-
 	w.WriteHeader(http.StatusOK)
 	// io.Copy → statusWriter.ReadFrom → TCPConn.ReadFrom → sendfile(2) on Linux.
 	// No re-hashing: read-time integrity is the scrubber's job (maintenance/scrub.go).
-	if _, err := io.Copy(w, f); err != nil {
+	n, err := io.Copy(w, f)
+	if h.metrics != nil && n > 0 {
+		h.metrics.BytesDownloaded.Add(n)
+	}
+	if err != nil {
 		h.log.Warn("send object", "err", err, "bucket", bucketName, "key", objectKey)
 	}
 }
@@ -237,12 +265,12 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 // GET minus the body. x-amz-checksum-sha256 (base64) is exposed so clients can
 // verify post-download without a second round-trip.
 func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucketName, objectKey string) {
-	if h.metrics != nil {
-		h.metrics.HeadObjectTotal.Add(1)
-	}
 	token, bucket, ok := h.requireAuthBucket(r, w, meta.ActionObjectGet, bucketName, objectKey)
 	if !ok {
 		return
+	}
+	if h.metrics != nil {
+		h.metrics.HeadObjectTotal.Add(1)
 	}
 
 	obj, err := h.objops.HeadObject(r.Context(), token, bucketName, objectKey, h.buildIdentityWithBucket(r, meta.ActionObjectGet, bucket))
@@ -262,15 +290,25 @@ func (h *Handler) handleHeadObject(w http.ResponseWriter, r *http.Request, bucke
 		return
 	}
 
-	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("Content-Type", sanitizeHeaderValue(obj.ContentType))
 	w.Header().Set("Content-Length", strconv.FormatInt(obj.SizeBytes, 10))
 	w.Header().Set("ETag", formatETag(obj.ETag))
 	w.Header().Set("Last-Modified", obj.UpdatedAt.UTC().Format(http.TimeFormat))
 	setChecksumHeader(w, obj.ChecksumSHA256)
-	for k, v := range obj.MetadataHeaders {
-		w.Header().Set(k, v)
-	}
+	writeUserMetadataHeaders(w, obj.MetadataHeaders)
 	w.WriteHeader(http.StatusOK)
+}
+
+// writeUserMetadataHeaders writes x-amz-meta-* headers to w after sanitizing
+// both keys and values against CRLF, NUL, and control characters.
+func writeUserMetadataHeaders(w http.ResponseWriter, metadata map[string]string) {
+	for k, v := range metadata {
+		sk, ok := sanitizeHeaderKey(k)
+		if !ok || !strings.HasPrefix(strings.ToLower(sk), "x-amz-meta-") {
+			continue
+		}
+		w.Header().Set(sk, sanitizeHeaderValue(v))
+	}
 }
 
 // handleDeleteObject handles DELETE /<bucket>/<key>. Returns 204 No Content

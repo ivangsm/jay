@@ -23,6 +23,24 @@ func (h *Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, dstBu
 	}
 	dstResource := "/" + dstBucket + "/" + dstKey
 
+	directive := strings.TrimSpace(r.Header.Get("x-amz-metadata-directive"))
+	var (
+		replaceMetadata bool
+		contentType     string
+		userMeta        map[string]string
+	)
+	switch strings.ToUpper(directive) {
+	case "", "COPY":
+	case "REPLACE":
+		replaceMetadata = true
+		contentType = r.Header.Get("Content-Type")
+		userMeta = extractUserMetadataHeaders(r.Header)
+	default:
+		writeS3Error(w, r, http.StatusBadRequest, S3ErrInvalidArgument,
+			"Invalid x-amz-metadata-directive", dstResource)
+		return
+	}
+
 	// What the client asked for is read before anything is copied: an algorithm
 	// jay cannot compute has to be refused with nothing written, the same rule
 	// PutObject follows. The AWS CLI only sends the header when someone passes
@@ -85,7 +103,13 @@ func (h *Handler) handleCopyObject(w http.ResponseWriter, r *http.Request, dstBu
 
 	newObj, err := h.objops.CopyObject(r.Context(), token,
 		srcBucket, srcKey, dstBucket, dstKey,
-		objops.CopyOptions{Digester: digester, BeforeCommit: beforeCommit},
+		objops.CopyOptions{
+			Digester:        digester,
+			BeforeCommit:    beforeCommit,
+			ReplaceMetadata: replaceMetadata,
+			ContentType:     contentType,
+			UserMetadata:    userMeta,
+		},
 		h.buildIdentity(r, meta.ActionObjectPut))
 	if err != nil {
 		h.writeCopyError(w, r, err, srcResource, dstResource, checksumReq.Algorithm)
