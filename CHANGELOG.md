@@ -8,6 +8,12 @@ section here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions are [SemVer](https://semver.org/).
 
+## [1.1.1] - 2026-12-15
+
+### Fixed
+
+- **Concurrent GET overwrite resilience:** Increased bounded `ENOENT` retry attempts from 1 to 3 in `handleGetObject` to prevent transient `NoSuchKey` responses under heavy concurrent overwrites, and stabilized `TestGetObject_ConcurrentOverwriteRetriesENOENT` and `TestProtoIPLimiter_ProtectsHandshake` under `-race` CI runners.
+
 ## [1.1.0] - 2026-12-15
 
 ### Highlights
@@ -464,7 +470,8 @@ the handshake, which carries the token secret, stops travelling in the clear.
 - If you set `JAY_BACKUP_DIR`, rename it to `JAY_METADATA_BACKUP_DIR` at your
   convenience; the old name keeps working.
 
-[Unreleased]: https://github.com/ivangsm/jay/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/ivangsm/jay/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/ivangsm/jay/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/ivangsm/jay/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/ivangsm/jay/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/ivangsm/jay/compare/v1.0.0...v1.0.1
