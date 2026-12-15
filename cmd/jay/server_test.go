@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +50,93 @@ func TestStartServerBindsSynchronously(t *testing.T) {
 		t.Fatal("missing shutdown function")
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := shutdown(ctx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+}
+
+func TestStartServer_HalfConfiguredTLSFailsSynchronously(t *testing.T) {
+	certPath, keyPath := writeTestKeyPair(t)
+
+	for _, tc := range []struct {
+		name string
+		cert string
+		key  string
+	}{
+		{"cert without key", certPath, ""},
+		{"key without cert", "", keyPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &syncBuffer{}
+			log := slog.New(slog.NewJSONHandler(buf, nil))
+			shutdown, err := startServer("127.0.0.1:0", http.NewServeMux(), log, "test", tc.cert, tc.key)
+			if err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				_ = shutdown(ctx)
+				cancel()
+				t.Fatal("expected error for half-configured TLS, must not fall back to plaintext")
+			}
+			if shutdown != nil {
+				t.Fatal("shutdown should be nil when TLS setup fails")
+			}
+			if strings.Contains(buf.String(), "server listening") {
+				t.Fatalf("must not announce listening when TLS setup fails: %s", buf.String())
+			}
+		})
+	}
+}
+
+func TestStartServer_InvalidTLSFilesFailSynchronously(t *testing.T) {
+	dir := t.TempDir()
+	badCert := filepath.Join(dir, "bad-cert.pem")
+	badKey := filepath.Join(dir, "bad-key.pem")
+	if err := os.WriteFile(badCert, []byte("not pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badKey, []byte("not pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cert string
+		key  string
+	}{
+		{"missing files", filepath.Join(dir, "missing.crt"), filepath.Join(dir, "missing.key")},
+		{"corrupt files", badCert, badKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := &syncBuffer{}
+			log := slog.New(slog.NewJSONHandler(buf, nil))
+			shutdown, err := startServer("127.0.0.1:0", http.NewServeMux(), log, "test", tc.cert, tc.key)
+			if err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				_ = shutdown(ctx)
+				cancel()
+				t.Fatal("expected synchronous error for invalid TLS cert/key")
+			}
+			if shutdown != nil {
+				t.Fatal("shutdown should be nil when TLS load fails")
+			}
+			if strings.Contains(buf.String(), "server listening") {
+				t.Fatalf("must not announce listening before TLS cert loads: %s", buf.String())
+			}
+		})
+	}
+}
+
+func TestStartServer_ValidTLSStartsCleanly(t *testing.T) {
+	certPath, keyPath := writeTestKeyPair(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	shutdown, err := startServer("127.0.0.1:0", http.NewServeMux(), log, "test", certPath, keyPath)
+	if err != nil {
+		t.Fatalf("start TLS server: %v", err)
+	}
+	if shutdown == nil {
+		t.Fatal("missing shutdown function")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if err := shutdown(ctx); err != nil {
@@ -211,5 +300,95 @@ func TestLivenessHandler_AlwaysOK(t *testing.T) {
 	hc.LivenessHandler(rec, httptest.NewRequest(http.MethodGet, "/health/live", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("status: got %d, want 200", rec.Code)
+	}
+}
+
+func TestHealthChecker_PingDBSingleflightCoalescesConcurrentCalls(t *testing.T) {
+	hc, _ := newTestHealthChecker(t, 0)
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	hc.pingFn = func() error {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return nil
+	}
+
+	const workers = 20
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			errs <- hc.pingDB(2 * time.Second)
+		}()
+	}
+
+	<-started
+	// Allow sibling goroutines to enter pingDB and join the in-flight call.
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("pingFn called %d times across %d concurrent probes, want 1", got, workers)
+	}
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("unexpected pingDB error: %v", err)
+		}
+	}
+}
+
+func TestHealthChecker_PingDBSingleflightTimeoutDoesNotPileUp(t *testing.T) {
+	hc, _ := newTestHealthChecker(t, 0)
+	var calls atomic.Int32
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	hc.pingFn = func() error {
+		n := calls.Add(1)
+		if n == 1 {
+			<-release
+			close(finished)
+		}
+		return nil
+	}
+
+	if err := hc.pingDB(20 * time.Millisecond); err == nil {
+		t.Fatal("expected first ping to time out")
+	}
+	// A second probe while the first is still wedged must share the flight,
+	// not spawn another db.View goroutine.
+	if err := hc.pingDB(20 * time.Millisecond); err == nil {
+		t.Fatal("expected second ping to time out")
+	}
+	if got := calls.Load(); got != 1 {
+		close(release)
+		t.Fatalf("wedged DB triggered %d concurrent flights, want 1", got)
+	}
+
+	close(release)
+	<-finished
+	// Give the goroutine a moment to clear pingInFlight after closing finished.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		hc.pingMu.Lock()
+		inFlight := hc.pingInFlight != nil
+		hc.pingMu.Unlock()
+		if !inFlight {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := hc.pingDB(time.Second); err != nil {
+		t.Fatalf("subsequent ping after recovery failed: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 total flights after recovery, got %d", got)
 	}
 }

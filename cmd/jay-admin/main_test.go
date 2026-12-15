@@ -930,3 +930,67 @@ func TestContract_CreateAndDeleteBucket(t *testing.T) {
 		t.Fatalf("delete missing: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
+
+func TestAdminHTTPClient_Timeout(t *testing.T) {
+	if adminHTTPClient.Timeout != 30*time.Second {
+		t.Fatalf("adminHTTPClient.Timeout = %v, want 30s", adminHTTPClient.Timeout)
+	}
+
+	prev := adminHTTPClient
+	adminHTTPClient = &http.Client{Timeout: 50 * time.Millisecond}
+	defer func() { adminHTTPClient = prev }()
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+
+	code, _, stderr := runCLI(t, nil, "", against(slow.URL, "list-accounts")...)
+	if code == 0 {
+		t.Fatal("expected timeout failure, got exit 0")
+	}
+	if !strings.Contains(strings.ToLower(stderr), "deadline exceeded") && !strings.Contains(strings.ToLower(stderr), "timeout") {
+		t.Fatalf("expected timeout error in stderr, got: %s", stderr)
+	}
+}
+
+func TestRun_EscapesDynamicPathSegments(t *testing.T) {
+	var mu sync.Mutex
+	var rawURIs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		rawURIs = append(rawURIs, r.RequestURI)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+
+	policyFile := writePolicyFile(t, policyDocument)
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"revoke-token", "-id", "tok/with?special#chars"}, "/_jay/tokens/tok%2Fwith%3Fspecial%23chars"},
+		{[]string{"delete-bucket", "-name", "b?x=1#frag"}, "/_jay/buckets/b%3Fx=1%23frag"},
+		{[]string{"get-bucket", "-bucket", "b?x=1#frag"}, "/_jay/buckets/b%3Fx=1%23frag"},
+		{[]string{"set-bucket-policy", "-bucket", "b?x=1#frag", "-file", policyFile}, "/_jay/buckets/b%3Fx=1%23frag/policy"},
+		{[]string{"delete-bucket-policy", "-bucket", "b?x=1#frag"}, "/_jay/buckets/b%3Fx=1%23frag/policy"},
+		{[]string{"set-bucket-visibility", "-bucket", "b?x=1#frag", "-visibility", "private"}, "/_jay/buckets/b%3Fx=1%23frag/visibility"},
+	}
+
+	for i, tc := range cases {
+		code, _, stderr := runCLI(t, nil, "", against(srv.URL, tc.args...)...)
+		if code != 0 {
+			t.Fatalf("%v failed (exit %d): %s", tc.args, code, stderr)
+		}
+		mu.Lock()
+		got := rawURIs[i]
+		mu.Unlock()
+		if got != tc.want {
+			t.Errorf("args %v: RequestURI = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}

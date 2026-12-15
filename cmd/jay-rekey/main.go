@@ -22,6 +22,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/ivangsm/jay/meta"
 )
@@ -40,6 +42,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	dbPath := flags.String("db", "", "Direct path to jay.db (overrides -data-dir)")
 	oldSecret := flags.String("old-secret", getenv("JAY_OLD_SIGNING_SECRET"), "Old JAY_SIGNING_SECRET used to encrypt existing tokens")
 	newSecret := flags.String("new-secret", getenv("JAY_SIGNING_SECRET"), "New JAY_SIGNING_SECRET to re-encrypt tokens with")
+	failOnCorrupt := flags.Bool("fail-on-corrupt", false, "Abort before re-encrypting if any token record is corrupt or unreadable")
 	if err := flags.Parse(args[1:]); err != nil {
 		// The exit codes flag.ExitOnError uses: asking for help is not a failure.
 		if errors.Is(err, flag.ErrHelp) {
@@ -61,6 +64,10 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	}
 	if *oldSecret == *newSecret {
 		return fail(stderr, "old and new secrets are identical — nothing to do")
+	}
+	if len(*newSecret) < meta.MinSigningSecretLen {
+		return fail(stderr, "new secret must be at least %d bytes (got %d) — nothing was rekeyed",
+			meta.MinSigningSecretLen, len(*newSecret))
 	}
 
 	// meta.Open creates the database it is pointed at. Here that turned a typo
@@ -84,9 +91,31 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	}
 	defer func() { _ = db.Close() }()
 
+	var corruptKeys []string
+	db.SetDecodeFailureHook(func(_ string, key string) {
+		corruptKeys = append(corruptKeys, key)
+	})
+	if _, err := db.ListTokens(""); err != nil {
+		return fail(stderr, "scan tokens: %v", err)
+	}
+	db.SetDecodeFailureHook(nil)
+	if len(corruptKeys) > 0 {
+		if *failOnCorrupt {
+			return fail(stderr, "found %d corrupt token record(s) (%s) with --fail-on-corrupt; nothing was rekeyed",
+				len(corruptKeys), strings.Join(corruptKeys, ", "))
+		}
+		_, _ = fmt.Fprintf(stderr, "jay-rekey: warning: found %d corrupt token record(s) (%s) that will be skipped\n",
+			len(corruptKeys), strings.Join(corruptKeys, ", "))
+	}
+
+	backupPath, err := writePreRekeyBackup(db, path)
+	if err != nil {
+		return fail(stderr, "create pre-rekey backup: %v — nothing was rekeyed", err)
+	}
+
 	n, err := db.RekeyTokens(*oldSecret, *newSecret)
 	if err != nil {
-		return fail(stderr, "%v", err)
+		return fail(stderr, "%v (pre-rekey backup at %s)", err, backupPath)
 	}
 
 	if n == 0 {
@@ -97,6 +126,58 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		_, _ = fmt.Fprintf(stdout, "Rekeyed %d token(s) successfully.\n", n)
 	}
 	return 0
+}
+
+// writePreRekeyBackup creates a consistent atomic snapshot at
+// <dbPath>.pre-rekey.<timestamp>.bak in the database directory before mutating.
+func writePreRekeyBackup(db *meta.DB, dbPath string) (string, error) {
+	dir := filepath.Dir(dbPath)
+	base := filepath.Base(dbPath)
+	ts := time.Now().UTC().Format("20060102T150405Z")
+	backupPath := filepath.Join(dir, fmt.Sprintf("%s.pre-rekey.%s.bak", base, ts))
+	for i := 1; ; i++ {
+		if _, err := os.Lstat(backupPath); os.IsNotExist(err) {
+			break
+		}
+		backupPath = filepath.Join(dir, fmt.Sprintf("%s.pre-rekey.%s-%d.bak", base, ts, i))
+	}
+
+	tmp, err := os.CreateTemp(dir, ".pre-rekey-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := db.Backup(tmp); err != nil {
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, backupPath); err != nil {
+		return "", err
+	}
+	committed = true
+
+	d, err := os.Open(dir)
+	if err == nil {
+		err = d.Sync()
+		_ = d.Close()
+	}
+	if err != nil {
+		return "", err
+	}
+	return backupPath, nil
 }
 
 // fail prints the error the way the tool always has and returns exit code 1.

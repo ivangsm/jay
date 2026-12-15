@@ -36,12 +36,12 @@ ENV JAY_ADMIN_ADDR=:9001
 # should be accessed via internal networks only.
 EXPOSE 9000
 
-# El healthcheck respeta JAY_ADMIN_ADDR: el despliegue del monorepo corre el
-# admin en :4011, no en el :9001 del default upstream, y un healthcheck fijo
+# El healthcheck respeta JAY_ADMIN_ADDR y TLS: el despliegue del monorepo corre
+# el admin en :4011, no en el :9001 del default upstream, y un healthcheck fijo
 # marcaba el contenedor como unhealthy para siempre.
 HEALTHCHECK --interval=10s --timeout=5s --retries=3 --start-period=10s \
-  CMD wget --no-verbose --tries=1 --spider \
-      "http://localhost:${JAY_ADMIN_ADDR##*:}/health/ready" || exit 1
+  CMD scheme=http; [ -n "$JAY_TLS_CERT" ] && scheme=https; wget --no-check-certificate --no-verbose --tries=1 --spider \
+      "$scheme://localhost:${JAY_ADMIN_ADDR##*:}/health/ready" || exit 1
 
 USER jay
 

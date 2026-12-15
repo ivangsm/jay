@@ -127,13 +127,124 @@ func TestOriginUsesHTTPSOnTLS(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "https://admin.test/console/api/session", nil)
 	r.TLS = &tlsState
 	r.Header.Set("Origin", "https://admin.test")
-	if !checkOrigin(r) {
+	h := &Handler{trustProxyHeaders: false}
+	if !h.checkOrigin(r) {
 		t.Fatal("own https origin refused")
 	}
 	r.Header.Set("Origin", "http://admin.test")
-	if checkOrigin(r) {
+	if h.checkOrigin(r) {
 		t.Fatal("http origin accepted on a TLS request")
 	}
+}
+
+func TestXForwardedProtoRequiresTrustProxyHeaders(t *testing.T) {
+	t.Run("default false ignores X-Forwarded-Proto", func(t *testing.T) {
+		hn := newHarness(t) // TrustProxyHeaders defaults to false
+		if hn.cfg.TrustProxyHeaders {
+			t.Fatal("TrustProxyHeaders must default to false")
+		}
+
+		// Login with spoofed X-Forwarded-Proto: https must NOT mark the cookie Secure.
+		loginReq := jsonReq(http.MethodPost, "/console/api/session", `{"token":"`+testAdminToken+`"}`)
+		loginReq.Header.Set("X-Forwarded-Proto", "https")
+		rec := hn.serve(loginReq)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("login status %d: %s", rec.Code, rec.Body)
+		}
+		cookies := rec.Result().Cookies()
+		if len(cookies) != 1 || cookies[0].Secure {
+			t.Fatalf("expected non-Secure cookie when TrustProxyHeaders=false, got %+v", cookies)
+		}
+
+		// Unsafe request with Origin: https://... and X-Forwarded-Proto: https
+		// must be refused when TrustProxyHeaders is false.
+		c := hn.login()
+		r := c.newReq(http.MethodPost, "/console/api/admin/accounts", strings.NewReader(`{}`))
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Origin", "https://example.com")
+		if rec := hn.serve(r); rec.Code != http.StatusForbidden {
+			t.Fatalf("spoofed X-Forwarded-Proto https origin accepted: status %d", rec.Code)
+		}
+		if hn.admin.count() != 0 {
+			t.Fatalf("refused request reached admin API (%d calls)", hn.admin.count())
+		}
+
+		// Stale cookie clear also respects TrustProxyHeaders=false.
+		stale := jsonReq(http.MethodGet, "/console/api/session", "")
+		stale.AddCookie(&http.Cookie{Name: hn.h.cookieName, Value: "unknown"})
+		stale.Header.Set("X-Forwarded-Proto", "https")
+		staleRec := hn.serve(stale)
+		if staleRec.Code != http.StatusUnauthorized {
+			t.Fatalf("stale status %d", staleRec.Code)
+		}
+		if sc := staleRec.Result().Cookies(); len(sc) != 1 || sc[0].Secure {
+			t.Fatalf("cleared cookie Secure should be false when TrustProxyHeaders=false, got %+v", sc)
+		}
+	})
+
+	t.Run("true trusts X-Forwarded-Proto for cookie and CSRF origin", func(t *testing.T) {
+		hn := newHarness(t, func(c *Config) { c.TrustProxyHeaders = true })
+
+		// Login behind TLS proxy sets Secure cookie.
+		loginReq := jsonReq(http.MethodPost, "/console/api/session", `{"token":"`+testAdminToken+`"}`)
+		loginReq.Header.Set("X-Forwarded-Proto", "https")
+		loginReq.Header.Set("Origin", "https://example.com")
+		rec := hn.serve(loginReq)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("login behind TLS proxy failed: status %d body %s", rec.Code, rec.Body)
+		}
+		cookies := rec.Result().Cookies()
+		if len(cookies) != 1 || !cookies[0].Secure {
+			t.Fatalf("expected Secure cookie when TrustProxyHeaders=true and X-Forwarded-Proto=https, got %+v", cookies)
+		}
+
+		// Plain HTTP request (no X-Forwarded-Proto) still gets non-Secure cookie.
+		plainLogin := jsonReq(http.MethodPost, "/console/api/session", `{"token":"`+testAdminToken+`"}`)
+		plainRec := hn.serve(plainLogin)
+		if plainRec.Code != http.StatusCreated {
+			t.Fatalf("plain login status %d", plainRec.Code)
+		}
+		if pc := plainRec.Result().Cookies(); len(pc) != 1 || pc[0].Secure {
+			t.Fatalf("expected non-Secure cookie without X-Forwarded-Proto=https, got %+v", pc)
+		}
+
+		// Unsafe request behind TLS proxy accepts https Origin and refuses http Origin.
+		c := hn.login()
+		okReq := c.newReq(http.MethodPost, "/console/api/admin/accounts", strings.NewReader(`{}`))
+		okReq.Header.Set("X-Forwarded-Proto", "https, http")
+		okReq.Header.Set("Origin", "https://example.com")
+		if rec := hn.serve(okReq); rec.Code != http.StatusOK {
+			t.Fatalf("https origin behind proxy refused: status %d body %s", rec.Code, rec.Body)
+		}
+
+		badReq := c.newReq(http.MethodPost, "/console/api/admin/accounts", strings.NewReader(`{}`))
+		badReq.Header.Set("X-Forwarded-Proto", "https")
+		badReq.Header.Set("Origin", "http://example.com")
+		if rec := hn.serve(badReq); rec.Code != http.StatusForbidden {
+			t.Fatalf("http origin behind https proxy accepted: status %d", rec.Code)
+		}
+
+		// Logout behind TLS proxy clears cookie with Secure=true.
+		logoutReq := c.newReq(http.MethodDelete, "/console/api/session", nil)
+		logoutReq.Header.Set("X-Forwarded-Proto", "https")
+		logoutReq.Header.Set("Origin", "https://example.com")
+		logoutRec := hn.serve(logoutReq)
+		if logoutRec.Code != http.StatusNoContent {
+			t.Fatalf("logout status %d body %s", logoutRec.Code, logoutRec.Body)
+		}
+		if lc := logoutRec.Result().Cookies(); len(lc) != 1 || !lc[0].Secure || lc[0].MaxAge >= 0 {
+			t.Fatalf("logout cleared cookie = %+v, want Secure=true and MaxAge<0", lc)
+		}
+
+		// Direct TLS cannot be downgraded by X-Forwarded-Proto: http.
+		tlsReq := httptest.NewRequest(http.MethodPost, "https://admin.test/console/api/session", nil)
+		tlsReq.TLS = &tlsState
+		tlsReq.Header.Set("X-Forwarded-Proto", "http")
+		tlsReq.Header.Set("Origin", "http://admin.test")
+		if (&Handler{trustProxyHeaders: true}).checkOrigin(tlsReq) {
+			t.Fatal("X-Forwarded-Proto: http downgraded a direct TLS connection")
+		}
+	})
 }
 
 func TestEveryResponseCarriesTheCommonHeaders(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -706,6 +707,55 @@ func TestAdminAuth_TheFailureCountMatchesTheMap(t *testing.T) {
 			t.Fatalf("the map holds %d sources, over the cap of %d", n, authFailureCap)
 		}
 	})
+}
+
+func TestAdminAuth_EvictingGuardSkipsRedundantConcurrentEvictions(t *testing.T) {
+	h := gateOnlyHandler(t)
+
+	start := time.Now().Add(-authFailureWindow / 2)
+	for i := range 20 {
+		h.recordAuthFailure("10.10.0."+strconv.Itoa(i), start.Add(time.Duration(i)*time.Millisecond))
+	}
+
+	// While evicting is held true, a concurrent eviction call is a no-op.
+	h.evicting.Store(true)
+	h.evictOldestAuthFailures(5)
+	if got := h.authFailureMapLen(); got != 20 {
+		t.Fatalf("eviction ran while evicting guard was held: map len = %d, want 20", got)
+	}
+	h.evicting.Store(false)
+
+	// Releasing the guard allows eviction to proceed normally.
+	h.evictOldestAuthFailures(5)
+	if got := h.authFailureMapLen(); got != 15 {
+		t.Fatalf("eviction did not run after guard released: map len = %d, want 15", got)
+	}
+
+	// Concurrent insertions crossing authFailureCap keep map length bounded and
+	// counter accurate under -race.
+	for i := range authFailureCap {
+		h.recordAuthFailure("10.20."+strconv.Itoa(i/256)+"."+strconv.Itoa(i%256), start.Add(time.Duration(i)*time.Millisecond))
+	}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 25 {
+				h.recordAuthFailure("172.18."+strconv.Itoa(id)+"."+strconv.Itoa(j), time.Now())
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	walked := 0
+	h.authFailures.Range(func(_, _ any) bool { walked++; return true })
+	if got := h.authFailureMapLen(); got != walked {
+		t.Fatalf("counter %d != walked map len %d", got, walked)
+	}
+	if h.evicting.Load() {
+		t.Fatal("evicting flag left true after concurrent evictions finished")
+	}
 }
 
 // A method a path does not serve is a 405 that names the methods it does
@@ -1558,4 +1608,36 @@ func TestPurgeAll_EmptyQuarantinePurgesNothing(t *testing.T) {
 			t.Fatalf("%s after an empty purge-all: %d %q", key, code, body)
 		}
 	}
+}
+
+func TestAdminJSON_MaxBodySize(t *testing.T) {
+	f := newControlFixture(t)
+	big := strings.Repeat("a", maxAdminJSONBody)
+
+	cases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/_jay/accounts", `{"name":"` + big + `"}`},
+		{http.MethodPost, "/_jay/tokens", `{"name":"` + big + `"}`},
+		{http.MethodPost, "/_jay/presign", `{"bucket":"` + big + `"}`},
+		{http.MethodPost, "/_jay/quarantine/revalidate", `{"key":"` + big + `"}`},
+		{http.MethodDelete, "/_jay/quarantine", `{"key":"` + big + `"}`},
+		{http.MethodPost, "/_jay/buckets", `{"name":"` + big + `"}`},
+		{http.MethodPut, "/_jay/buckets/" + ctlBucket + "/visibility", `{"visibility":"` + big + `"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			w := f.as(t, tc.method, tc.path, tc.body)
+			requireStatus(t, w, http.StatusRequestEntityTooLarge)
+		})
+	}
+
+	// Bucket policy keeps its own stricter 64 KiB cap.
+	overPolicy := `{"statements":[{"effect":"allow","actions":["*"],"subjects":["*"],"prefixes":["` +
+		strings.Repeat("p", maxBucketPolicyBytes) + `"]}]}`
+	w := f.as(t, http.MethodPut, "/_jay/buckets/"+ctlBucket+"/policy", overPolicy)
+	requireStatus(t, w, http.StatusRequestEntityTooLarge)
 }

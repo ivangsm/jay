@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/ivangsm/jay/auth"
-	"github.com/ivangsm/jay/internal/jsonx"
 	"github.com/ivangsm/jay/internal/objops"
 	"github.com/ivangsm/jay/meta"
 )
@@ -149,8 +148,7 @@ type createBucketRequest struct {
 // for the operator who has no token of that account to PUT one with.
 func (h *Handler) handleCreateBucket(w http.ResponseWriter, r *http.Request) {
 	var req createBucketRequest
-	if err := jsonv2.UnmarshalRead(r.Body, &req, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if req.OwnerAccountID == "" {
@@ -305,8 +303,7 @@ func (h *Handler) handlePutBucketVisibility(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req visibilityRequest
-	if err := jsonv2.UnmarshalRead(r.Body, &req, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	// Checked here as well as in meta so the caller gets the list of accepted

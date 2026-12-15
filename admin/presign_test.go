@@ -9,14 +9,17 @@ package admin
 
 import (
 	jsonv2 "encoding/json/v2"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"uuid"
 
 	"github.com/ivangsm/jay/api"
@@ -266,6 +269,38 @@ func TestPresign_RejectsExpiryBeyondSevenDays(t *testing.T) {
 				t.Fatalf("want 400, got %d: %s", code, body)
 			}
 		})
+	}
+}
+
+func TestPresign_RejectsNegativeAndOverflowExpiresSeconds(t *testing.T) {
+	f := newPresignFixture(t, "jay.test:9000")
+
+	badValues := []int64{
+		-1,
+		-3600,
+		math.MinInt64,
+		604801,
+		math.MaxInt64/int64(time.Second) + 1,
+		10_000_000_000, // overflows time.Duration when multiplied by time.Second
+		math.MaxInt64,
+	}
+	for _, style := range []string{presignStyleJay, presignStyleAWS} {
+		for _, exp := range badValues {
+			t.Run(fmt.Sprintf("%s/%d", style, exp), func(t *testing.T) {
+				payload := fmt.Sprintf(`{"token_id":"presign-token","method":"GET","bucket":"presign-bucket","key":"hello.txt","expires_seconds":%d,"style":%q}`, exp, style)
+				code, _, body := f.callPresign(t, payload)
+				if code != http.StatusBadRequest {
+					t.Fatalf("expires_seconds=%d (%s): want 400, got %d: %s", exp, style, code, body)
+				}
+			})
+		}
+	}
+
+	// Exact ceiling (7 days) is accepted.
+	code, _, body := f.callPresign(t,
+		`{"token_id":"presign-token","method":"GET","bucket":"presign-bucket","key":"hello.txt","expires_seconds":604800,"style":"jay"}`)
+	if code != http.StatusOK {
+		t.Fatalf("expires_seconds=604800: want 200, got %d: %s", code, body)
 	}
 }
 

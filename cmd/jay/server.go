@@ -41,16 +41,37 @@ func nativeTLSConfig(cfg Config) (*tls.Config, error) {
 }
 
 // startServer starts an HTTP server and returns a shutdown function.
-// If certFile and keyFile are non-empty, it starts with TLS.
+// If certFile or keyFile is non-empty, both must be set and loadable before
+// the listener binds or announces itself; TLS configuration errors never fall
+// back to plaintext HTTP.
 func startServer(addr string, handler http.Handler, log *slog.Logger, name, certFile, keyFile string) (shutdown func(context.Context) error, err error) {
+	var tlsConfig *tls.Config
+	switch {
+	case certFile == "" && keyFile == "":
+	case certFile == "":
+		return nil, errors.New("tls_key is set without tls_cert")
+	case keyFile == "":
+		return nil, errors.New("tls_cert is set without tls_key")
+	default:
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS key pair (%s): %w", name, err)
+		}
+		tlsConfig = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+	}
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 
 	srv := &http.Server{
-		Addr:    addr,
-		Handler: handler,
+		Addr:      addr,
+		Handler:   handler,
+		TLSConfig: tlsConfig,
 		// ReadTimeout covers headers plus body, and a 5 GiB PUT needs those
 		// five minutes. ReadHeaderTimeout bounds the header phase separately so
 		// a slowloris cannot hold the connection for the full five minutes.
@@ -77,9 +98,9 @@ func startServer(addr string, handler http.Handler, log *slog.Logger, name, cert
 
 	go func() {
 		var err error
-		if certFile != "" && keyFile != "" {
+		if tlsConfig != nil {
 			log.Info("server listening (TLS)", "name", name, "addr", addr)
-			err = srv.ServeTLS(ln, certFile, keyFile)
+			err = srv.ServeTLS(ln, "", "")
 		} else {
 			log.Info("server listening", "name", name, "addr", addr)
 			err = srv.Serve(ln)

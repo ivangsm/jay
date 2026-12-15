@@ -48,9 +48,15 @@ func runEnvToYAML(args []string, stdout, stderr io.Writer) error {
 			warnings = append(warnings, fmt.Sprintf("line %d: unknown env key %s, skipping", lineNum, key))
 			continue
 		}
+		if value == "" && key != "JAY_NATIVE_ADDR" {
+			continue
+		}
 
 		typed, err := coerceEnvValue(value, spec.kind)
 		if err != nil {
+			if spec.kind == typeBool {
+				return fmt.Errorf("line %d: %s: %w", lineNum, key, err)
+			}
 			warnings = append(warnings, fmt.Sprintf("line %d: %s: %v, keeping as string", lineNum, key, err))
 			typed = value
 		}
@@ -104,13 +110,11 @@ func coerceEnvValue(v string, kind fieldType) (any, error) {
 	case typeString:
 		return v, nil
 	case typeBool:
-		switch strings.ToLower(v) {
-		case "true", "1", "yes", "on":
-			return true, nil
-		case "false", "0", "no", "off", "":
-			return false, nil
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("not a bool: %q", v)
 		}
-		return nil, fmt.Errorf("not a bool: %q", v)
+		return b, nil
 	case typeInt:
 		if v == "" {
 			return 0, nil

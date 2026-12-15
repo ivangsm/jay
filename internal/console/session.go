@@ -149,20 +149,20 @@ func (s *sessionStore) len() int {
 
 // sessionCookie builds the cookie that carries id. It is a browser-session
 // cookie (no Max-Age, no Domain): the server decides when it dies.
-func (h *Handler) sessionCookie(id string) *http.Cookie {
+func (h *Handler) sessionCookie(id string, r *http.Request) *http.Cookie {
 	return &http.Cookie{
 		Name:     h.cookieName,
 		Value:    id,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   h.info.TLS,
+		Secure:   h.info.TLS || h.isRequestHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	}
 }
 
 // clearCookie expires the session cookie in the browser.
-func (h *Handler) clearCookie(w http.ResponseWriter) {
-	c := h.sessionCookie("")
+func (h *Handler) clearCookie(w http.ResponseWriter, r *http.Request) {
+	c := h.sessionCookie("", r)
 	c.MaxAge = -1
 	http.SetCookie(w, c)
 }
@@ -179,7 +179,7 @@ func (h *Handler) requireSession(w http.ResponseWriter, r *http.Request) (sess s
 		return sess, true
 	}
 	if id != "" {
-		h.clearCookie(w)
+		h.clearCookie(w, r)
 	}
 	writeJSONReason(w, http.StatusUnauthorized, "not signed in", reason)
 	return session{}, false

@@ -19,6 +19,7 @@ import (
 
 	"github.com/ivangsm/jay/auth"
 	"github.com/ivangsm/jay/meta"
+	bolt "go.etcd.io/bbolt"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -373,4 +374,91 @@ func TestRun_HelpAndBadFlags(t *testing.T) {
 	if code != 2 || !strings.Contains(stderr, "no-such-flag") {
 		t.Fatalf("unknown flag: exit %d, stderr %q; want 2, as flag.ExitOnError exits", code, stderr)
 	}
+}
+
+func TestRun_CreatesPreRekeyBackup(t *testing.T) {
+	dataDir, dbPath, toks := seedDataDir(t, oldSecret, 2)
+
+	code, _, stderr := rekey(t, map[string]string{
+		"JAY_DATA_DIR":           dataDir,
+		"JAY_OLD_SIGNING_SECRET": oldSecret,
+		"JAY_SIGNING_SECRET":     newSecret,
+	})
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+
+	matches, err := filepath.Glob(dbPath + ".pre-rekey.*.bak")
+	if err != nil {
+		t.Fatalf("glob backups: %v", err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 pre-rekey backup, got %v", matches)
+	}
+	// The backup must reflect the pre-rekey state (readable under oldSecret).
+	requireAllUnder(t, matches[0], oldSecret, "pre-rekey backup", toks)
+	requireAllUnder(t, dbPath, newSecret, "rekeyed db", toks)
+}
+
+func TestRun_ShortNewSecretFailsBeforeCreatingBackup(t *testing.T) {
+	dataDir, dbPath, _ := seedDataDir(t, oldSecret, 1)
+	short := strings.Repeat("s", meta.MinSigningSecretLen-1)
+
+	code, _, _ := rekey(t, map[string]string{
+		"JAY_DATA_DIR":           dataDir,
+		"JAY_OLD_SIGNING_SECRET": oldSecret,
+		"JAY_SIGNING_SECRET":     short,
+	})
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d", code)
+	}
+	matches, _ := filepath.Glob(dbPath + ".pre-rekey.*.bak")
+	if len(matches) != 0 {
+		t.Fatalf("short secret check must happen before backup creation, found %v", matches)
+	}
+}
+
+func TestRun_CorruptTokenRecord_WarnVsFailOnCorrupt(t *testing.T) {
+	dataDir, dbPath, toks := seedDataDir(t, oldSecret, 2)
+
+	// Inject a corrupt JSON record into the tokens bucket.
+	raw, err := bolt.Open(dbPath, 0o600, nil)
+	if err != nil {
+		t.Fatalf("bolt open: %v", err)
+	}
+	if err := raw.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("tokens")).Put([]byte("corrupt-tok"), []byte("{not-json"))
+	}); err != nil {
+		t.Fatalf("inject corrupt token: %v", err)
+	}
+	_ = raw.Close()
+
+	env := map[string]string{
+		"JAY_DATA_DIR":           dataDir,
+		"JAY_OLD_SIGNING_SECRET": oldSecret,
+		"JAY_SIGNING_SECRET":     newSecret,
+	}
+
+	// With --fail-on-corrupt: must abort without mutating healthy tokens.
+	code, stdout, stderr := rekey(t, env, "--fail-on-corrupt")
+	if code != 1 || stdout != "" {
+		t.Fatalf("--fail-on-corrupt: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "corrupt-tok") {
+		t.Fatalf("--fail-on-corrupt stderr should name corrupt key: %q", stderr)
+	}
+	requireAllUnder(t, dbPath, oldSecret, "old after --fail-on-corrupt", toks)
+
+	// Without --fail-on-corrupt: warns clearly on stderr and rekeys healthy tokens.
+	code, stdout, stderr = rekey(t, env)
+	if code != 0 {
+		t.Fatalf("without --fail-on-corrupt: exit=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stderr, "corrupt-tok") {
+		t.Fatalf("without --fail-on-corrupt stderr should warn about corrupt key: %q", stderr)
+	}
+	if !strings.Contains(stdout, "Rekeyed 2 token(s)") {
+		t.Fatalf("stdout = %q", stdout)
+	}
+	requireAllUnder(t, dbPath, newSecret, "new after rekey", toks)
 }

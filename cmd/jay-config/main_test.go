@@ -405,6 +405,118 @@ JAY_SCRUB_INTERVAL_HOURS=${INTERVAL}
 	}
 }
 
+func TestEnvToYAML_OmitsEmptyVarsExceptNativeAddr(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, ".env")
+	out := filepath.Join(dir, "config.yml")
+	writeFile(t, in, `JAY_DATA_DIR=./data
+JAY_ADMIN_TOKEN=
+JAY_TLS_CERT=""
+JAY_TLS_KEY=''
+JAY_TRUST_PROXY_HEADERS=
+JAY_SCRUB_INTERVAL_HOURS=
+JAY_RATE_LIMIT=
+JAY_NATIVE_ADDR=
+`)
+	code, _, stderrOut := runCLI(t, "env-to-yaml", "--input", in, "--output", out)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderrOut)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "data_dir: ./data") {
+		t.Errorf("missing data_dir: %s", content)
+	}
+	if !strings.Contains(content, `native_addr: ""`) {
+		t.Errorf("empty JAY_NATIVE_ADDR must be preserved as native_addr: \"\":\n%s", content)
+	}
+	for _, omitted := range []string{"admin_token", "tls_cert", "tls_key", "trust_proxy_headers", "scrub", "rate_limit"} {
+		if strings.Contains(content, omitted) {
+			t.Errorf("empty env var %s should be omitted, got:\n%s", omitted, content)
+		}
+	}
+}
+
+func TestEnvToYAML_StrictBooleanParsing(t *testing.T) {
+	for _, bad := range []string{"yes", "no", "on", "off", "maybe", "2"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			dir := t.TempDir()
+			in := filepath.Join(dir, ".env")
+			out := filepath.Join(dir, "config.yml")
+			writeFile(t, in, "JAY_TRUST_PROXY_HEADERS="+bad+"\n")
+			code, _, stderrOut := runCLI(t, "env-to-yaml", "--input", in, "--output", out)
+			if code == 0 {
+				t.Fatalf("invalid bool %q succeeded, expected error", bad)
+			}
+			if !strings.Contains(stderrOut, "not a bool") {
+				t.Errorf("expected bool error on stderr, got: %s", stderrOut)
+			}
+		})
+	}
+
+	for _, tc := range []struct{ raw, want string }{
+		{"true", "trust_proxy_headers: true"},
+		{"1", "trust_proxy_headers: true"},
+		{"TRUE", "trust_proxy_headers: true"},
+		{"false", "trust_proxy_headers: false"},
+		{"0", "trust_proxy_headers: false"},
+		{"FALSE", "trust_proxy_headers: false"},
+	} {
+		t.Run("valid_"+tc.raw, func(t *testing.T) {
+			dir := t.TempDir()
+			in := filepath.Join(dir, ".env")
+			out := filepath.Join(dir, "config.yml")
+			writeFile(t, in, "JAY_TRUST_PROXY_HEADERS="+tc.raw+"\n")
+			code, _, stderrOut := runCLI(t, "env-to-yaml", "--input", in, "--output", out)
+			if code != 0 {
+				t.Fatalf("valid bool %q failed: %s", tc.raw, stderrOut)
+			}
+			data, _ := os.ReadFile(out)
+			if !strings.Contains(string(data), tc.want) {
+				t.Errorf("got:\n%s\nwant %q", string(data), tc.want)
+			}
+		})
+	}
+}
+
+func TestEnvToYAML_OutputPermissions0600(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, ".env")
+	out := filepath.Join(dir, "config.yml")
+	writeFile(t, in, "JAY_ADMIN_TOKEN="+longSecret+"\n")
+
+	code, _, stderrOut := runCLI(t, "env-to-yaml", "--input", in, "--output", out)
+	if code != 0 {
+		t.Fatalf("exit=%d stderr=%s", code, stderrOut)
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatalf("stat output: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("output permissions = %04o, want 0600", perm)
+	}
+
+	// Overwriting a pre-existing 0644 file must also tighten permissions to 0600.
+	if err := os.Chmod(out, 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	code, _, stderrOut = runCLI(t, "env-to-yaml", "--input", in, "--output", out)
+	if code != 0 {
+		t.Fatalf("overwrite exit=%d stderr=%s", code, stderrOut)
+	}
+	info, err = os.Stat(out)
+	if err != nil {
+		t.Fatalf("stat overwritten output: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("overwritten permissions = %04o, want 0600", perm)
+	}
+}
+
 // A quoted scalar reaches the server as a string, and the loader parses it
 // with strconv (toBool, toInt64, toFloat64 in cmd/jay), so "true", "5" and
 // "0.5" boot the server, as does a whole float such as 50.0 for an integer
@@ -445,4 +557,134 @@ func TestValidate_ScalarsTheServerAccepts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidate_RateLimits(t *testing.T) {
+	base := "admin_token: " + longSecret + "\nsigning_secret: " + longSecret + "\n"
+
+	badCases := []struct {
+		name, extra, wantErr string
+	}{
+		{"negative rate_limit", "rate_limit: -1\n", "rate_limit must be >= 0"},
+		{"yaml nan", "rate_limit: .nan\n", "rate_limit must be finite"},
+		{"string NaN", "rate_limit: \"NaN\"\n", "rate_limit must be finite"},
+		{"yaml +inf", "rate_limit: .inf\n", "rate_limit must be finite"},
+		{"yaml -inf", "rate_limit: -.inf\n", "rate_limit must be finite"},
+		{"string +Inf", "rate_limit: \"+Inf\"\n", "rate_limit must be finite"},
+		{"string -Inf", "rate_limit: \"-Inf\"\n", "rate_limit must be finite"},
+		{"negative rate_burst with zero rate_limit", "rate_limit: 0\nrate_burst: -1\n", "rate_burst must be >= 0"},
+		{"zero rate_burst with default positive rate_limit", "rate_burst: 0\n", "rate_burst must be > 0"},
+		{"zero rate_burst with explicit positive rate_limit", "rate_limit: 0.5\nrate_burst: 0\n", "rate_burst must be > 0"},
+		{"zero float rate_burst with positive rate_limit", "rate_limit: 10\nrate_burst: 0.0\n", "rate_burst must be > 0"},
+		{"overflow rate_burst", "rate_burst: 2147483648\n", "rate_burst must be <="},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := filepath.Join(t.TempDir(), "config.yml")
+			writeFile(t, in, base+tc.extra)
+			code, _, stderrOut := runCLI(t, "validate", "--input", in)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for:\n%s", tc.extra)
+			}
+			if !strings.Contains(stderrOut, tc.wantErr) {
+				t.Errorf("want error %q, got: %s", tc.wantErr, stderrOut)
+			}
+		})
+	}
+
+	okCases := []struct{ name, extra string }{
+		{"zero rate_limit and zero rate_burst", "rate_limit: 0\nrate_burst: 0\n"},
+		{"positive rate_limit and positive rate_burst", "rate_limit: 10.5\nrate_burst: 1\n"},
+	}
+	for _, tc := range okCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := filepath.Join(t.TempDir(), "config.yml")
+			writeFile(t, in, base+tc.extra)
+			if code, _, stderrOut := runCLI(t, "validate", "--input", in); code != 0 {
+				t.Fatalf("expected exit 0 for %q, stderr: %s", tc.extra, stderrOut)
+			}
+		})
+	}
+}
+
+func TestValidate_TLSPairs(t *testing.T) {
+	base := "admin_token: " + longSecret + "\nsigning_secret: " + longSecret + "\n"
+
+	badCases := []struct {
+		name, extra, wantErr string
+	}{
+		{"tls_cert without tls_key", "tls_cert: /etc/jay/cert.pem\n", "tls_cert is set without tls_key"},
+		{"tls_key without tls_cert", "tls_key: /etc/jay/key.pem\n", "tls_key is set without tls_cert"},
+		{"tls_cert with empty tls_key", "tls_cert: /etc/jay/cert.pem\ntls_key: \"\"\n", "tls_cert is set without tls_key"},
+		{"native_tls_cert without native_tls_key", "native_tls_cert: /etc/jay/nc.pem\n", "native_tls_cert is set without native_tls_key"},
+		{"native_tls_key without native_tls_cert", "native_tls_key: /etc/jay/nk.pem\n", "native_tls_key is set without native_tls_cert"},
+		{"native_tls_key with null native_tls_cert", "native_tls_cert:\nnative_tls_key: /etc/jay/nk.pem\n", "native_tls_key is set without native_tls_cert"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := filepath.Join(t.TempDir(), "config.yml")
+			writeFile(t, in, base+tc.extra)
+			code, _, stderrOut := runCLI(t, "validate", "--input", in)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for:\n%s", tc.extra)
+			}
+			if !strings.Contains(stderrOut, tc.wantErr) {
+				t.Errorf("want error %q, got: %s", tc.wantErr, stderrOut)
+			}
+		})
+	}
+
+	okCases := []struct{ name, extra string }{
+		{"both tls set", "tls_cert: /c.pem\ntls_key: /k.pem\n"},
+		{"both native tls set", "native_tls_cert: /nc.pem\nnative_tls_key: /nk.pem\n"},
+		{"both empty", "tls_cert: \"\"\ntls_key: \"\"\nnative_tls_cert:\nnative_tls_key:\n"},
+		{"interpolated templates", "tls_cert: ${JAY_TLS_CERT:-}\ntls_key: ${JAY_TLS_KEY:-}\n"},
+	}
+	for _, tc := range okCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := filepath.Join(t.TempDir(), "config.yml")
+			writeFile(t, in, base+tc.extra)
+			if code, _, stderrOut := runCLI(t, "validate", "--input", in); code != 0 {
+				t.Fatalf("expected exit 0 for %q, stderr: %s", tc.extra, stderrOut)
+			}
+		})
+	}
+}
+
+func TestValidate_SeedTokenRules(t *testing.T) {
+	base := "admin_token: " + longSecret + "\nsigning_secret: " + longSecret + "\n"
+
+	badCases := []struct {
+		name, block, wantErr string
+	}{
+		{"empty mapping", "seed_token: {}\n", "seed_token is partial"},
+		{"empty account", "seed_token:\n  account: \"\"\n  id: i\n  secret: s\n", "empty required field"},
+		{"empty id", "seed_token:\n  account: a\n  id: \"\"\n  secret: s\n", "empty required field"},
+		{"empty secret", "seed_token:\n  account: a\n  id: i\n  secret: \"\"\n", "empty required field"},
+		{"null secret", "seed_token:\n  account: a\n  id: i\n  secret:\n", "empty required field"},
+		{"all three empty", "seed_token:\n  account: \"\"\n  id: \"\"\n  secret: \"\"\n", "empty required field"},
+		{"secret > 72 bytes", "seed_token:\n  account: a\n  id: i\n  secret: " + strings.Repeat("x", 73) + "\n", "72-byte limit"},
+		{"non-string secret", "seed_token:\n  account: a\n  id: i\n  secret: 12345\n", "expected string for seed_token.secret"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := filepath.Join(t.TempDir(), "config.yml")
+			writeFile(t, in, base+tc.block)
+			code, _, stderrOut := runCLI(t, "validate", "--input", in)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for:\n%s", tc.block)
+			}
+			if !strings.Contains(stderrOut, tc.wantErr) {
+				t.Errorf("want error %q, got: %s", tc.wantErr, stderrOut)
+			}
+		})
+	}
+
+	t.Run("secret exactly 72 bytes is valid", func(t *testing.T) {
+		in := filepath.Join(t.TempDir(), "config.yml")
+		writeFile(t, in, base+"seed_token:\n  account: a\n  id: i\n  secret: "+strings.Repeat("x", 72)+"\n")
+		if code, _, stderrOut := runCLI(t, "validate", "--input", in); code != 0 {
+			t.Fatalf("expected 72-byte secret to pass, stderr: %s", stderrOut)
+		}
+	})
 }

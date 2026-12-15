@@ -41,6 +41,15 @@ type yamlKeyBinding struct {
 	// set still works — it writes the same Config field — but says so at WARN
 	// on every startup that uses it. See deprecatedAlias.
 	deprecatedFor string
+	// secret marks a binding whose values must be redacted in startup logs.
+	secret bool
+}
+
+// redactSecret marks a binding as holding a secret so conflict warnings log
+// "[redacted]" instead of the plaintext YAML or env values.
+func redactSecret(b yamlKeyBinding) yamlKeyBinding {
+	b.secret = true
+	return b
 }
 
 // deprecatedAlias marks a binding as the old spelling of another one. The alias
@@ -151,8 +160,8 @@ func bindings() []yamlKeyBinding {
 		// Empty disables the native listener — from YAML and from the
 		// environment alike. See withEmptyAsValue.
 		withEmptyAsValue(bindString("native_addr", "JAY_NATIVE_ADDR", func(c *Config) *string { return &c.NativeAddr })),
-		bindString("admin_token", "JAY_ADMIN_TOKEN", func(c *Config) *string { return &c.AdminToken }),
-		bindString("signing_secret", "JAY_SIGNING_SECRET", func(c *Config) *string { return &c.SigningSecret }),
+		redactSecret(bindString("admin_token", "JAY_ADMIN_TOKEN", func(c *Config) *string { return &c.AdminToken })),
+		redactSecret(bindString("signing_secret", "JAY_SIGNING_SECRET", func(c *Config) *string { return &c.SigningSecret })),
 		bindString("log_level", "JAY_LOG_LEVEL", func(c *Config) *string { return &c.LogLevel }),
 		bindString("tls_cert", "JAY_TLS_CERT", func(c *Config) *string { return &c.TLSCert }),
 		bindString("tls_key", "JAY_TLS_KEY", func(c *Config) *string { return &c.TLSKey }),
@@ -183,7 +192,7 @@ func bindings() []yamlKeyBinding {
 
 		// GET /metrics. A secret like admin_token: no default, and a short
 		// one aborts the boot (see checkMetricsAccess).
-		bindString("metrics.token", "JAY_METRICS_TOKEN", func(c *Config) *string { return &c.MetricsToken }),
+		redactSecret(bindString("metrics.token", "JAY_METRICS_TOKEN", func(c *Config) *string { return &c.MetricsToken })),
 		bindBool("metrics.public", "JAY_METRICS_PUBLIC", func(c *Config) *bool { return &c.MetricsPublic }),
 
 		// The web console. No default but off: nothing new is exposed unless
@@ -192,10 +201,10 @@ func bindings() []yamlKeyBinding {
 
 		bindString("seed_token.account", "JAY_SEED_TOKEN_ACCOUNT", func(c *Config) *string { return &c.SeedTokenAccount }),
 		bindString("seed_token.id", "JAY_SEED_TOKEN_ID", func(c *Config) *string { return &c.SeedTokenID }),
-		bindString("seed_token.secret", "JAY_SEED_TOKEN_SECRET", func(c *Config) *string { return &c.SeedTokenSecret }),
+		redactSecret(bindString("seed_token.secret", "JAY_SEED_TOKEN_SECRET", func(c *Config) *string { return &c.SeedTokenSecret })),
 
 		bindString("client.token_id", "JAY_TOKEN_ID", func(c *Config) *string { return &c.ClientTokenID }),
-		bindString("client.token_secret", "JAY_TOKEN_SECRET", func(c *Config) *string { return &c.ClientTokenSecret }),
+		redactSecret(bindString("client.token_secret", "JAY_TOKEN_SECRET", func(c *Config) *string { return &c.ClientTokenSecret })),
 	}
 }
 
@@ -287,12 +296,16 @@ func applyEnvOverlay(cfg *Config, yamlMap map[string]any, log *slog.Logger) {
 			if yamlRaw, had := yamlMap[b.path]; had {
 				yamlStr := stringify(yamlRaw)
 				if yamlStr != "" && yamlStr != v {
+					yamlVal, envVal := yamlStr, v
+					if b.secret {
+						yamlVal, envVal = "[redacted]", "[redacted]"
+					}
 					log.Warn(
 						"config: env var overrides YAML value",
 						"key", b.path,
 						"env_var", b.envVar,
-						"yaml_value", yamlStr,
-						"env_value", v,
+						"yaml_value", yamlVal,
+						"env_value", envVal,
 					)
 				}
 			}

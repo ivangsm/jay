@@ -4,6 +4,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -33,6 +34,15 @@ type HealthChecker struct {
 	// readiness response. It is fixed at construction, so the handler needs no
 	// synchronisation.
 	durability Durability
+
+	pingMu       sync.Mutex
+	pingInFlight *pingFlight
+	pingFn       func() error // nil uses hc.db.BucketStats
+}
+
+type pingFlight struct {
+	done chan struct{}
+	err  error
 }
 
 // Durability is the readiness probe's answer to "what of my data does this
@@ -138,20 +148,44 @@ func (hc *HealthChecker) readinessProblem() string {
 }
 
 // pingDB runs a cheap read transaction against bbolt bounded by a deadline.
+// Concurrent callers coalesce onto a single in-flight ping so a burst of
+// /health/ready or /metrics requests cannot pile up redundant db.View calls.
 // meta.DB does not expose the raw bolt handle, so BucketStats — an O(1) View
 // over the maintained stats counter — doubles as a no-op ping. bbolt has no
-// context support, hence the goroutine+channel timeout; the buffered channel
-// lets a late-returning View finish without leaking the goroutine forever.
+// context support, hence the goroutine+channel timeout; the in-flight flight
+// stays active until the underlying call returns so a wedged DB does not leak
+// unbounded goroutines under repeated probes.
 func (hc *HealthChecker) pingDB(timeout time.Duration) error {
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := hc.db.BucketStats("_readiness_ping")
-		done <- err
-	}()
+	hc.pingMu.Lock()
+	call := hc.pingInFlight
+	if call == nil {
+		call = &pingFlight{done: make(chan struct{})}
+		hc.pingInFlight = call
+		pingFn := hc.pingFn
+		if pingFn == nil {
+			pingFn = func() error {
+				_, _, err := hc.db.BucketStats("_readiness_ping")
+				return err
+			}
+		}
+		go func() {
+			call.err = pingFn()
+			hc.pingMu.Lock()
+			if hc.pingInFlight == call {
+				hc.pingInFlight = nil
+			}
+			hc.pingMu.Unlock()
+			close(call.done)
+		}()
+	}
+	hc.pingMu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
-	case err := <-done:
-		return err
-	case <-time.After(timeout):
+	case <-call.done:
+		return call.err
+	case <-timer.C:
 		return fmt.Errorf("read transaction timed out after %s", timeout)
 	}
 }

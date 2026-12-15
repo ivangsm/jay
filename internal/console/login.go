@@ -100,7 +100,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		if evicted != "" {
 			h.log.Info("console session evicted", "session", shortKey(evicted))
 		}
-		http.SetCookie(w, h.sessionCookie(id))
+		http.SetCookie(w, h.sessionCookie(id, r))
 		h.audit(r, "console.login", sessionAttr(id))
 		writeJSON(w, http.StatusCreated, h.sessionInfo(sess))
 	case LoginLockedOut:
@@ -124,7 +124,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		id = c.Value
 	}
 	h.sessions.delete(id)
-	h.clearCookie(w)
+	h.clearCookie(w, r)
 	h.audit(r, "console.logout", sessionAttr(id))
 	w.WriteHeader(http.StatusNoContent)
 }

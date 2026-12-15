@@ -95,8 +95,12 @@ func openOutput(path string, stdout io.Writer) (io.Writer, func() error, error) 
 	if path == "" {
 		return stdout, func() error { return nil }, nil
 	}
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return nil, nil, err
 	}
 	return f, f.Close, nil

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -62,6 +63,7 @@ type Handler struct {
 	// authFailureCap entries — under source-address rotation, which is
 	// exactly when the cap matters.
 	authFailureCount atomic.Int64
+	evicting         atomic.Bool
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -170,6 +172,11 @@ func (h *Handler) sweepAuthFailures() {
 // evictOldestAuthFailures removes the N entries with the oldest lastFail
 // timestamps from the failure map. Called when the map exceeds the cap.
 func (h *Handler) evictOldestAuthFailures(n int) {
+	if !h.evicting.CompareAndSwap(false, true) {
+		return
+	}
+	defer h.evicting.Store(false)
+
 	type kv struct {
 		key      any
 		lastFail time.Time
@@ -479,14 +486,32 @@ func (h *Handler) lockedOut(ip string) (int, bool) {
 	return count, count >= maxAuthFailures
 }
 
+const maxAdminJSONBody = 1 << 20 // 1 MiB
+
+// decodeJSONBody decodes a strict JSON request body bounded by maxAdminJSONBody.
+// Bodies exceeding the limit fail with 413 Request Entity Too Large; malformed
+// or invalid payloads fail with 400 Bad Request.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBody)
+	if err := jsonv2.UnmarshalRead(r.Body, dst, jsonx.Strict); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	return true
+}
+
 type createAccountRequest struct {
 	Name string `json:"name"`
 }
 
 func (h *Handler) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req createAccountRequest
-	if err := jsonv2.UnmarshalRead(r.Body, &req, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	// The name is the only handle an operator has on an account — there is no
@@ -538,8 +563,7 @@ type createTokenResponse struct {
 
 func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	var req createTokenRequest
-	if err := jsonv2.UnmarshalRead(r.Body, &req, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -714,7 +738,7 @@ type presignRequest struct {
 	Method         string `json:"method"`
 	Bucket         string `json:"bucket"`
 	Key            string `json:"key"`
-	ExpiresSeconds int    `json:"expires_seconds"`
+	ExpiresSeconds int64  `json:"expires_seconds"`
 	// Style selects the signature form: "jay" (default) or "aws".
 	Style string `json:"style"`
 	// Host overrides the host baked into the URL. Required for the aws style
@@ -738,8 +762,7 @@ type presignResponse struct {
 // TODO(revisar): make "aws" the default once it has run in production.
 func (h *Handler) handlePresign(w http.ResponseWriter, r *http.Request) {
 	var req presignRequest
-	if err := jsonv2.UnmarshalRead(r.Body, &req, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 
@@ -764,8 +787,17 @@ func (h *Handler) handlePresign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.ExpiresSeconds <= 0 {
+	if req.ExpiresSeconds < 0 {
+		writeJSONError(w, http.StatusBadRequest, "expires_seconds must not be negative")
+		return
+	}
+	if req.ExpiresSeconds == 0 {
 		req.ExpiresSeconds = 3600
+	}
+	const maxExpiresSeconds = int64(maxPresignExpiry / time.Second)
+	if req.ExpiresSeconds > math.MaxInt64/int64(time.Second) || req.ExpiresSeconds > maxExpiresSeconds {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("expiration exceeds maximum of %d seconds", maxExpiresSeconds))
+		return
 	}
 	expires := time.Duration(req.ExpiresSeconds) * time.Second
 
@@ -840,7 +872,7 @@ func (h *Handler) handlePresign(w http.ResponseWriter, r *http.Request) {
 		slog.String("bucket", req.Bucket),
 		slog.String("key", req.Key),
 		slog.String("style", style),
-		slog.Int("expires_seconds", req.ExpiresSeconds),
+		slog.Int64("expires_seconds", req.ExpiresSeconds),
 		slog.String("expires_at", time.Now().Add(expires).UTC().Format(time.RFC3339)))
 
 	w.Header().Set("Content-Type", "application/json")
@@ -889,8 +921,7 @@ type quarantineRequest struct {
 
 func (h *Handler) handleRevalidate(w http.ResponseWriter, r *http.Request) {
 	var req quarantineRequest
-	if err := jsonv2.UnmarshalRead(r.Body, &req, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if req.BucketID == "" || req.Key == "" {
@@ -930,8 +961,7 @@ func (h *Handler) handlePurge(w http.ResponseWriter, r *http.Request) {
 		BucketID string `json:"bucket_id"`
 		Key      string `json:"key"`
 	}
-	if err := jsonv2.UnmarshalRead(r.Body, &body, jsonx.Strict); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSONBody(w, r, &body) {
 		return
 	}
 

@@ -511,3 +511,85 @@ func TestConsoleExposureWarning(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildConsole_TrustProxyHeaders(t *testing.T) {
+	newServer := func(t *testing.T, trustProxy bool) *httptest.Server {
+		t.Helper()
+		dir := t.TempDir()
+		db, err := meta.Open(filepath.Join(dir, "meta", "jay.db"))
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		db.SetSigningSecret(listenerSigning)
+		t.Cleanup(func() { _ = db.Close() })
+		st, err := store.New(dir)
+		if err != nil {
+			t.Fatalf("store: %v", err)
+		}
+		log := slog.New(slog.NewTextHandler(io.Discard, nil))
+		hc := NewHealthChecker(db, dir, 1, Durability{})
+		hc.SetReady(true)
+		cfg := Config{
+			DataDir:           dir,
+			AdminToken:        listenerAdminToken,
+			SigningSecret:     listenerSigning,
+			ListenAddr:        "jay.test:9000",
+			ConsoleEnabled:    true,
+			TrustProxyHeaders: trustProxy,
+		}
+		au := auth.New(db)
+		metrics := maintenance.NewMetrics()
+		s3 := newS3Handler(cfg, db, st, au, log, metrics)
+		t.Cleanup(s3.Close)
+		handler, adminHandler, err := buildAdminMux(cfg, db, st, au, metrics, hc, log, s3)
+		if err != nil {
+			t.Fatalf("buildAdminMux: %v", err)
+		}
+		t.Cleanup(func() { _ = adminHandler.Close() })
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	loginWithForwardedHTTPS := func(t *testing.T, srv *httptest.Server) *http.Response {
+		t.Helper()
+		srvURL, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("parse url: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/console/api/session",
+			strings.NewReader(`{"token":"`+listenerAdminToken+`"}`))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("Origin", "https://"+srvURL.Host)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do request: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	t.Run("disabled rejects spoofed https origin", func(t *testing.T) {
+		srv := newServer(t, false)
+		resp := loginWithForwardedHTTPS(t, srv)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 when TrustProxyHeaders is false", resp.StatusCode)
+		}
+	})
+
+	t.Run("enabled honors X-Forwarded-Proto for origin and Secure cookie", func(t *testing.T) {
+		srv := newServer(t, true)
+		resp := loginWithForwardedHTTPS(t, srv)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("status = %d, want 201 when TrustProxyHeaders is true", resp.StatusCode)
+		}
+		cookies := resp.Cookies()
+		if len(cookies) == 0 || !cookies[0].Secure {
+			t.Fatalf("expected Secure session cookie, got %+v", cookies)
+		}
+	})
+}

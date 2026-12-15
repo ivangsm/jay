@@ -964,3 +964,82 @@ func TestLoadConfigFromSources_ConsoleEnabled(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadConfigFromSources_SecretsRedactedInConflictLog(t *testing.T) {
+	clearJAYEnv(t)
+
+	yamlSecrets := map[string]string{
+		"admin_token":         "yaml-secret-admin-token-0123456789",
+		"signing_secret":      "yaml-secret-signing-key-0123456789",
+		"metrics_token":       "yaml-secret-metrics-tok-0123456789",
+		"seed_token_secret":   "yaml-secret-seed-secret-0123456789",
+		"client_token_secret": "yaml-secret-client-tok-0123456789",
+	}
+	envSecrets := map[string]string{
+		"JAY_ADMIN_TOKEN":       "env-secret-admin-token-9876543210",
+		"JAY_SIGNING_SECRET":    "env-secret-signing-key-9876543210",
+		"JAY_METRICS_TOKEN":     "env-secret-metrics-tok-9876543210",
+		"JAY_SEED_TOKEN_SECRET": "env-secret-seed-secret-9876543210",
+		"JAY_TOKEN_SECRET":      "env-secret-client-tok-9876543210",
+	}
+
+	yamlBody := strings.Join([]string{
+		`listen_addr: ":4010"`,
+		"admin_token: " + yamlSecrets["admin_token"],
+		"signing_secret: " + yamlSecrets["signing_secret"],
+		"metrics:",
+		"  token: " + yamlSecrets["metrics_token"],
+		"seed_token:",
+		"  secret: " + yamlSecrets["seed_token_secret"],
+		"client:",
+		"  token_secret: " + yamlSecrets["client_token_secret"],
+	}, "\n") + "\n"
+
+	path := filepath.Join(t.TempDir(), "jay.yaml")
+	if err := os.WriteFile(path, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+
+	t.Setenv("JAY_LISTEN_ADDR", ":5010")
+	for envVar, val := range envSecrets {
+		t.Setenv(envVar, val)
+	}
+
+	log, buf := captureLogger()
+	cfg, err := LoadConfigFromSources(path, log)
+	if err != nil {
+		t.Fatalf("LoadConfigFromSources: %v", err)
+	}
+
+	if cfg.AdminToken != envSecrets["JAY_ADMIN_TOKEN"] ||
+		cfg.SigningSecret != envSecrets["JAY_SIGNING_SECRET"] ||
+		cfg.MetricsToken != envSecrets["JAY_METRICS_TOKEN"] ||
+		cfg.SeedTokenSecret != envSecrets["JAY_SEED_TOKEN_SECRET"] ||
+		cfg.ClientTokenSecret != envSecrets["JAY_TOKEN_SECRET"] {
+		t.Fatal("env secret overrides did not apply to Config")
+	}
+
+	out := buf.String()
+	for _, key := range []string{"admin_token", "signing_secret", "metrics.token", "seed_token.secret", "client.token_secret"} {
+		if !strings.Contains(out, `"key":"`+key+`"`) {
+			t.Errorf("missing conflict warning for %s in log: %s", key, out)
+		}
+	}
+	if !strings.Contains(out, `"yaml_value":"[redacted]","env_value":"[redacted]"`) {
+		t.Errorf("expected redacted conflict values in log: %s", out)
+	}
+	for name, secret := range yamlSecrets {
+		if strings.Contains(out, secret) {
+			t.Errorf("YAML secret %s leaked in log: %s", name, out)
+		}
+	}
+	for name, secret := range envSecrets {
+		if strings.Contains(out, secret) {
+			t.Errorf("env secret %s leaked in log: %s", name, out)
+		}
+	}
+	// Non-secret conflicts keep their values for diagnostics.
+	if !strings.Contains(out, `"yaml_value":":4010","env_value":":5010"`) {
+		t.Errorf("non-secret conflict values unexpectedly redacted: %s", out)
+	}
+}

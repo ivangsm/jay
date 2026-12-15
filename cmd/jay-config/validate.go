@@ -89,7 +89,8 @@ func validateDocument(root *yaml.Node, path string) (errs []string, warns []stri
 
 	validateTypes(path, fields, &errs)
 	validateSecrets(path, fields, &errs)
-	validateSeedToken(path, fields, top, &errs)
+	validateTLS(path, fields, &errs)
+	validateSeedToken(path, fields, &errs, &warns)
 	validateScrub(path, fields, &errs, &warns)
 	validateRate(path, fields, &errs)
 	validateNative(path, fields, &errs)
@@ -163,7 +164,7 @@ func checkScalarType(n *yaml.Node, kind fieldType) bool {
 	}
 	switch kind {
 	case typeString:
-		return true
+		return n.Tag == "!!str" || n.Tag == "" || n.Tag == "!!null"
 	case typeBool:
 		switch n.Tag {
 		case "!!bool", "":
@@ -280,7 +281,35 @@ func validateSecrets(path string, fields map[string]*yaml.Node, errs *[]string) 
 	}
 }
 
-func validateSeedToken(path string, fields map[string]*yaml.Node, top *yaml.Node, errs *[]string) {
+const maxBcryptSecretBytes = 72
+
+func validateTLS(path string, fields map[string]*yaml.Node, errs *[]string) {
+	validateTLSPair(path, fields, "tls_cert", "tls_key", errs)
+	validateTLSPair(path, fields, "native_tls_cert", "native_tls_key", errs)
+}
+
+func validateTLSPair(path string, fields map[string]*yaml.Node, certKey, keyKey string, errs *[]string) {
+	certSet, certInterp := tlsFieldState(fields[certKey])
+	keySet, keyInterp := tlsFieldState(fields[keyKey])
+	if certSet && !keySet && !keyInterp {
+		*errs = append(*errs, fmt.Sprintf("%s: %s is set without %s", locLabel(path, fields[certKey]), certKey, keyKey))
+	}
+	if keySet && !certSet && !certInterp {
+		*errs = append(*errs, fmt.Sprintf("%s: %s is set without %s", locLabel(path, fields[keyKey]), keyKey, certKey))
+	}
+}
+
+func tlsFieldState(n *yaml.Node) (set, interp bool) {
+	if n == nil || n.Kind != yaml.ScalarNode || n.Tag == "!!null" {
+		return false, false
+	}
+	if isInterpolation(n.Value) {
+		return false, true
+	}
+	return n.Value != "", false
+}
+
+func validateSeedToken(path string, fields map[string]*yaml.Node, errs, warns *[]string) {
 	st, ok := fields["seed_token"]
 	if !ok {
 		return
@@ -289,21 +318,36 @@ func validateSeedToken(path string, fields map[string]*yaml.Node, top *yaml.Node
 		*errs = append(*errs, locLabel(path, st)+": seed_token must be a mapping")
 		return
 	}
-	present := map[string]bool{}
-	for _, k := range []string{"account", "id", "secret"} {
-		if findChild(st, k) != nil {
-			present[k] = true
+	for i := 0; i+1 < len(st.Content); i += 2 {
+		k := st.Content[i]
+		if !nestedKnownKeys["seed_token"][k.Value] {
+			*warns = append(*warns, fmt.Sprintf("%s: unknown seed_token key %q", locLabel(path, k), k.Value))
 		}
 	}
-	n := len(present)
-	if n != 0 && n != 3 {
-		missing := []string{}
-		for _, k := range []string{"account", "id", "secret"} {
-			if !present[k] {
-				missing = append(missing, k)
-			}
+
+	var missing, empty []string
+	for _, k := range []string{"account", "id", "secret"} {
+		child := findChild(st, k)
+		if child == nil {
+			missing = append(missing, k)
+			continue
 		}
-		*errs = append(*errs, fmt.Sprintf("%s: seed_token is partial — missing: %s (all three must be present or all three absent)", locLabel(path, st), strings.Join(missing, ", ")))
+		if child.Kind != yaml.ScalarNode || isInterpolation(child.Value) {
+			continue
+		}
+		if child.Tag == "!!null" || child.Value == "" {
+			empty = append(empty, k)
+		}
+	}
+	if len(missing) > 0 {
+		*errs = append(*errs, fmt.Sprintf("%s: seed_token is partial — missing: %s (all three must be present or seed_token omitted)", locLabel(path, st), strings.Join(missing, ", ")))
+	}
+	if len(empty) > 0 {
+		*errs = append(*errs, fmt.Sprintf("%s: seed_token has empty required field(s): %s", locLabel(path, st), strings.Join(empty, ", ")))
+	}
+
+	if sec := literalScalar(findChild(st, "secret")); sec != nil && (sec.Tag == "!!str" || sec.Tag == "") && len(sec.Value) > maxBcryptSecretBytes {
+		*errs = append(*errs, fmt.Sprintf("%s: seed_token.secret exceeds bcrypt %d-byte limit (got %d bytes)", locLabel(path, sec), maxBcryptSecretBytes, len(sec.Value)))
 	}
 }
 
@@ -342,14 +386,36 @@ func validateScrub(path string, fields map[string]*yaml.Node, errs *[]string, wa
 }
 
 func validateRate(path string, fields map[string]*yaml.Node, errs *[]string) {
-	if n, ok := fields["rate_limit"]; ok && n.Kind == yaml.ScalarNode && !isInterpolation(n.Value) {
-		if f, ok := parseFloat(n.Value); ok && f < 0 {
-			*errs = append(*errs, locLabel(path, n)+": rate_limit must be >= 0")
+	// defaultConfig() sets rate_limit to 100 (> 0) when omitted.
+	rateLimitPositive := true
+	if n, ok := fields["rate_limit"]; ok {
+		if n.Kind == yaml.ScalarNode && isInterpolation(n.Value) {
+			rateLimitPositive = false
+		} else if f, ok := parseYAMLFloat(n); ok {
+			switch {
+			case math.IsNaN(f) || math.IsInf(f, 0):
+				*errs = append(*errs, locLabel(path, n)+": rate_limit must be finite (not NaN or Inf)")
+				rateLimitPositive = false
+			case f < 0:
+				*errs = append(*errs, locLabel(path, n)+": rate_limit must be >= 0")
+				rateLimitPositive = false
+			default:
+				rateLimitPositive = f > 0
+			}
+		} else {
+			rateLimitPositive = false
 		}
 	}
-	if n, ok := fields["rate_burst"]; ok && n.Kind == yaml.ScalarNode && !isInterpolation(n.Value) {
-		if i, ok := parseInt(n.Value); ok && i < 0 {
-			*errs = append(*errs, locLabel(path, n)+": rate_burst must be >= 0")
+	if n, ok := fields["rate_burst"]; ok {
+		if i, ok := parseYAMLInt(n); ok {
+			switch {
+			case i < 0:
+				*errs = append(*errs, locLabel(path, n)+": rate_burst must be >= 0")
+			case i == 0 && rateLimitPositive:
+				*errs = append(*errs, locLabel(path, n)+": rate_burst must be > 0 when rate_limit > 0")
+			case i > math.MaxInt32:
+				*errs = append(*errs, fmt.Sprintf("%s: rate_burst must be <= %d", locLabel(path, n), math.MaxInt32))
+			}
 		}
 	}
 }
@@ -444,6 +510,52 @@ func validateLogLevel(path string, fields map[string]*yaml.Node, errs *[]string)
 	}
 }
 
+func parseYAMLFloat(n *yaml.Node) (float64, bool) {
+	if n == nil || n.Kind != yaml.ScalarNode || isInterpolation(n.Value) {
+		return 0, false
+	}
+	switch n.Tag {
+	case "!!int", "!!float", "!!str", "":
+	default:
+		return 0, false
+	}
+	switch strings.ToLower(n.Value) {
+	case ".nan", "nan":
+		return math.NaN(), true
+	case ".inf", "+.inf", "inf", "+inf":
+		return math.Inf(1), true
+	case "-.inf", "-inf":
+		return math.Inf(-1), true
+	}
+	f, err := strconv.ParseFloat(n.Value, 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+func parseYAMLInt(n *yaml.Node) (int64, bool) {
+	if n == nil || n.Kind != yaml.ScalarNode || isInterpolation(n.Value) {
+		return 0, false
+	}
+	switch n.Tag {
+	case "!!int", "!!str", "":
+		i, err := strconv.ParseInt(n.Value, 10, 64)
+		return i, err == nil
+	case "!!float":
+		f, err := strconv.ParseFloat(n.Value, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+			return 0, false
+		}
+		if f < math.MinInt64 || f >= 9223372036854775808.0 {
+			return 0, false
+		}
+		return int64(f), true
+	default:
+		return 0, false
+	}
+}
+
 func parseInt(s string) (int64, bool) {
 	if !isIntLiteral(s) {
 		return 0, false
@@ -462,37 +574,4 @@ func parseInt(s string) (int64, bool) {
 		n = n*10 + int64(s[i]-'0')
 	}
 	return sign * n, true
-}
-
-func parseFloat(s string) (float64, bool) {
-	if !isIntLiteral(s) && !isFloatLiteral(s) {
-		return 0, false
-	}
-	var whole, frac float64
-	var divisor float64 = 1
-	sign := 1.0
-	seenDot := false
-	i := 0
-	switch s[0] {
-	case '-':
-		sign = -1
-		i = 1
-	case '+':
-		i = 1
-	}
-	for ; i < len(s); i++ {
-		c := s[i]
-		if c == '.' {
-			seenDot = true
-			continue
-		}
-		d := float64(c - '0')
-		if seenDot {
-			divisor *= 10
-			frac += d / divisor
-		} else {
-			whole = whole*10 + d
-		}
-	}
-	return sign * (whole + frac), true
 }

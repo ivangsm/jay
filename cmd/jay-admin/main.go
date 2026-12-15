@@ -13,13 +13,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ivangsm/jay/internal/jsonx"
 	"github.com/ivangsm/jay/meta"
 )
+
+// adminHTTPClient is the dedicated HTTP client used by jay-admin commands so
+// requests never hang indefinitely on an unresponsive admin listener.
+var adminHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
@@ -177,36 +183,19 @@ func envOr(getenv func(string) string, key, fallback string) string {
 	return fallback
 }
 
-func doRequest(method, url, token string, body any) ([]byte, int, error) {
-	var bodyReader io.Reader
+func doRequest(method, rawURL, token string, body any) ([]byte, int, error) {
+	var bodyBytes []byte
 	if body != nil {
 		// The marshal error cannot be swallowed: sending an empty body would
 		// make the admin API answer 400, and the user would see an error with
 		// nothing to do with the real cause.
-		data, err := jsonv2.Marshal(body, jsonx.Wire)
+		var err error
+		bodyBytes, err = jsonv2.Marshal(body, jsonx.Wire)
 		if err != nil {
 			return nil, 0, fmt.Errorf("codificar request body: %w", err)
 		}
-		bodyReader = bytes.NewReader(data)
 	}
-
-	req, err := http.NewRequest(method, url, bodyReader)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	data, err := io.ReadAll(resp.Body)
-	return data, resp.StatusCode, err
+	return sendRequest(method, rawURL, token, bodyBytes)
 }
 
 // doRawRequest sends body as-is instead of marshalling a Go value into it.
@@ -216,15 +205,29 @@ func doRequest(method, url, token string, body any) ([]byte, int, error) {
 // re-escaped strings — so the bytes the server validates would not be the bytes
 // in the file, and a reported error would point at a line number that is not
 // there.
-func doRawRequest(method, url, token string, body []byte) ([]byte, int, error) {
-	req, err := http.NewRequest(method, url, bytes.NewReader(body))
+func doRawRequest(method, rawURL, token string, body []byte) ([]byte, int, error) {
+	if body == nil {
+		body = []byte{}
+	}
+	return sendRequest(method, rawURL, token, body)
+}
+
+func sendRequest(method, rawURL, token string, body []byte) ([]byte, int, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequest(method, rawURL, bodyReader)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := adminHTTPClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -348,7 +351,7 @@ func (c *client) revokeToken(args []string) error {
 		return errors.New("usage: revoke-token -id <token-id>")
 	}
 
-	data, status, err := doRequest("DELETE", c.addr+"/_jay/tokens/"+id, c.token, nil)
+	data, status, err := doRequest("DELETE", c.addr+"/_jay/tokens/"+url.PathEscape(id), c.token, nil)
 	if err != nil {
 		return err
 	}

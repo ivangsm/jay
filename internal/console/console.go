@@ -69,6 +69,10 @@ type Config struct {
 	Ready func() bool
 	Info  Info
 	Log   *slog.Logger
+	// TrustProxyHeaders controls whether X-Forwarded-Proto is trusted when
+	// determining if a request arrived over HTTPS (Secure cookies and CSRF
+	// origin checks). Defaults to false so untrusted clients cannot spoof it.
+	TrustProxyHeaders bool
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 	// Assets is the UI tree; nil means the embedded static/ tree.
@@ -82,16 +86,17 @@ const minAdminTokenLen = 32
 type Handler struct {
 	enabled bool
 
-	adminAPI     http.Handler
-	s3           http.Handler
-	adminToken   string
-	authenticate func(r *http.Request, candidate string) LoginResult
-	signS3       func(r *http.Request, tokenID string) error
-	tokens       TokenSource
-	ready        func() bool
-	info         Info
-	log          *slog.Logger
-	now          func() time.Time
+	adminAPI          http.Handler
+	s3                http.Handler
+	adminToken        string
+	authenticate      func(r *http.Request, candidate string) LoginResult
+	signS3            func(r *http.Request, tokenID string) error
+	tokens            TokenSource
+	ready             func() bool
+	info              Info
+	log               *slog.Logger
+	trustProxyHeaders bool
+	now               func() time.Time
 
 	sessions   *sessionStore
 	cookieName string
@@ -167,20 +172,21 @@ func New(cfg Config) (*Handler, error) {
 		name = cookieNameHost
 	}
 	return &Handler{
-		enabled:      true,
-		adminAPI:     cfg.AdminAPI,
-		s3:           cfg.S3,
-		adminToken:   cfg.AdminToken,
-		authenticate: cfg.Authenticate,
-		signS3:       cfg.SignS3,
-		tokens:       cfg.Tokens,
-		ready:        cfg.Ready,
-		info:         cfg.Info,
-		log:          cfg.Log,
-		now:          now,
-		sessions:     newSessionStore(),
-		cookieName:   name,
-		assets:       assets,
+		enabled:           true,
+		adminAPI:          cfg.AdminAPI,
+		s3:                cfg.S3,
+		adminToken:        cfg.AdminToken,
+		authenticate:      cfg.Authenticate,
+		signS3:            cfg.SignS3,
+		tokens:            cfg.Tokens,
+		ready:             cfg.Ready,
+		info:              cfg.Info,
+		log:               cfg.Log,
+		trustProxyHeaders: cfg.TrustProxyHeaders,
+		now:               now,
+		sessions:          newSessionStore(),
+		cookieName:        name,
+		assets:            assets,
 	}, nil
 }
 
@@ -206,7 +212,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(p, pathAPI) {
 		// Every API call, login included, passes the browser's own
 		// cross-site signals before anything else looks at it.
-		if !checkFetchMetadata(r) || !checkOrigin(r) {
+		if !checkFetchMetadata(r) || !h.checkOrigin(r) {
 			refuseCrossSite(w)
 			return
 		}

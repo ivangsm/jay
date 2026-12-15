@@ -73,7 +73,7 @@ func (c *client) getBucket(args []string) error {
 		return errors.New("usage: get-bucket -bucket <name>")
 	}
 
-	data, status, err := doRequest(http.MethodGet, c.addr+"/_jay/buckets/"+bucket, c.token, nil)
+	data, status, err := doRequest(http.MethodGet, c.addr+"/_jay/buckets/"+url.PathEscape(bucket), c.token, nil)
 	if err != nil {
 		return err
 	}
@@ -97,7 +97,7 @@ func (c *client) setBucketPolicy(args []string) error {
 	}
 	// Sent with doRawRequest so the server sees the bytes of the file, not a
 	// re-encoding of them.
-	data, status, err := doRawRequest(http.MethodPut, c.addr+"/_jay/buckets/"+bucket+"/policy", c.token, raw)
+	data, status, err := doRawRequest(http.MethodPut, c.addr+"/_jay/buckets/"+url.PathEscape(bucket)+"/policy", c.token, raw)
 	if err != nil {
 		return err
 	}
@@ -114,7 +114,7 @@ func (c *client) deleteBucketPolicy(args []string) error {
 		return errors.New("usage: delete-bucket-policy -bucket <name>")
 	}
 
-	data, status, err := doRequest(http.MethodDelete, c.addr+"/_jay/buckets/"+bucket+"/policy", c.token, nil)
+	data, status, err := doRequest(http.MethodDelete, c.addr+"/_jay/buckets/"+url.PathEscape(bucket)+"/policy", c.token, nil)
 	if err != nil {
 		return err
 	}
@@ -134,7 +134,7 @@ func (c *client) setBucketVisibility(args []string) error {
 	}
 
 	body := map[string]string{"visibility": visibility}
-	data, status, err := doRequest(http.MethodPut, c.addr+"/_jay/buckets/"+bucket+"/visibility", c.token, body)
+	data, status, err := doRequest(http.MethodPut, c.addr+"/_jay/buckets/"+url.PathEscape(bucket)+"/visibility", c.token, body)
 	if err != nil {
 		return err
 	}

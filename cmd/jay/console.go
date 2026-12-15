@@ -25,10 +25,11 @@ func buildConsole(
 	hc *HealthChecker, log *slog.Logger,
 ) (*console.Handler, error) {
 	return console.New(console.Config{
-		Enabled:    cfg.ConsoleEnabled,
-		AdminAPI:   adminHandler,
-		S3:         s3,
-		AdminToken: cfg.AdminToken,
+		Enabled:           cfg.ConsoleEnabled,
+		AdminAPI:          adminHandler,
+		S3:                s3,
+		AdminToken:        cfg.AdminToken,
+		TrustProxyHeaders: cfg.TrustProxyHeaders,
 		Authenticate: func(r *http.Request, candidate string) console.LoginResult {
 			switch adminHandler.AuthenticateAdminToken(r, candidate) {
 			case admin.CredentialAccepted:

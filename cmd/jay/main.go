@@ -43,7 +43,7 @@ const backupPruneMinCount = 3
 const (
 	backupInterval  = 1 * time.Hour
 	gcInterval      = 15 * time.Minute
-	shutdownTimeout = 30 * time.Second
+	shutdownTimeout = 20 * time.Second
 
 	// abortShutdownTimeout is the shorter budget used when a listener fails to
 	// bind and the process is exiting anyway.
@@ -118,9 +118,20 @@ func main() {
 		metrics.RecordMetadataDecodeFailure()
 	})
 
+	// Invalidate auth cache whenever a token is revoked/updated at the meta
+	// layer so the 5-minute cache TTL can't keep a killed token alive.
+	// Wired before the admin listener and recovery start so no request or
+	// recovery mutation can bypass it.
+	db.SetTokenInvalidateHook(au.InvalidateToken)
+
+	// Surface fsync failures to the metrics counter so operators can alert on
+	// durability loss without grepping logs.
+	st.SetFsyncErrorHook(func(err error) { metrics.RecordFsyncFailure() })
+
 	// Building the S3 handler touches no disk, so it is safe before recovery.
 	// The console dispatches into it, which is why it exists this early.
 	s3Handler := newS3Handler(cfg, db, st, au, log, metrics)
+	defer s3Handler.Close()
 
 	adminMux, adminHandler, err := buildAdminMux(cfg, db, st, au, metrics, hc, log, s3Handler)
 	if err != nil {
@@ -149,14 +160,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Invalidate auth cache whenever a token is revoked/updated at the meta
-	// layer so the 5-minute cache TTL can't keep a killed token alive.
-	db.SetTokenInvalidateHook(au.InvalidateToken)
-
-	// Surface fsync failures to the metrics counter so operators can alert on
-	// durability loss without grepping logs.
-	st.SetFsyncErrorHook(func(err error) { metrics.RecordFsyncFailure() })
-
 	stopMaintenance := startMaintenance(cfg, db, st, log, metrics)
 	defer stopMaintenance()
 
@@ -172,7 +175,7 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 
-	shutdownAll(log, shutdownAdmin, shutdownS3, shutdownNative, backupDone, backupWG)
+	shutdownAll(log, hc, shutdownAdmin, shutdownS3, shutdownNative, stopMaintenance, backupDone, backupWG)
 }
 
 // nativeAddrForLog renders the native listen address for the startup line. An
@@ -347,48 +350,73 @@ func startBackupLoop(db *meta.DB, cfg Config, log *slog.Logger) (chan struct{}, 
 	return done, &wg
 }
 
-// shutdownAll tears the process down in order.
-//
-// The backup loop stops first, before the deferred db.Close: a snapshot in
-// flight when bbolt closes underneath it is a corrupt backup, which is worse
-// than no backup because it satisfies retention silently.
+// shutdownAll tears the process down in order:
+//  1. Mark health readiness false immediately so load balancers stop routing.
+//  2. Drain all active listeners (S3, native, admin) in parallel under one
+//     20s budget (leaving headroom inside Docker's 30s stop_grace_period).
+//  3. Stop maintenance (GC, scrubber) and the backup loop explicitly before
+//     returning so every goroutine touching bbolt has exited prior to the
+//     deferred db.Close().
 func shutdownAll(
 	log *slog.Logger,
+	hc *HealthChecker,
 	shutdownAdmin, shutdownS3 func(context.Context) error,
 	shutdownNative func() error,
+	stopMaintenance func(),
 	backupDone chan struct{},
 	backupWG *sync.WaitGroup,
 ) {
+	if hc != nil {
+		hc.SetReady(false)
+	}
 	log.Info("jay: shutting down")
-
-	close(backupDone)
-	backupWG.Wait()
 
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	if err := shutdownS3(ctx); err != nil {
-		log.Error("s3 server shutdown error", "err", err)
+	var listenersWG sync.WaitGroup
+	if shutdownS3 != nil {
+		listenersWG.Go(func() {
+			if err := shutdownS3(ctx); err != nil {
+				log.Error("s3 server shutdown error", "err", err)
+			}
+		})
 	}
-	if err := shutdownAdmin(ctx); err != nil {
-		log.Error("admin server shutdown error", "err", err)
+	if shutdownAdmin != nil {
+		listenersWG.Go(func() {
+			if err := shutdownAdmin(ctx); err != nil {
+				log.Error("admin server shutdown error", "err", err)
+			}
+		})
 	}
-
-	// The native server's shutdown takes no context, so it gets its own timeout
-	// rather than being able to hang the process forever.
+	// The native server's shutdown takes no context, so bound it by the same
+	// shared budget rather than hanging the process forever.
 	if shutdownNative != nil {
-		done := make(chan struct{})
+		nativeDone := make(chan struct{})
 		go func() {
+			defer close(nativeDone)
 			if err := shutdownNative(); err != nil {
 				log.Error("native server shutdown error", "err", err)
 			}
-			close(done)
 		}()
-		select {
-		case <-done:
-		case <-time.After(shutdownTimeout):
-			log.Warn("native server shutdown timed out")
-		}
+		listenersWG.Go(func() {
+			select {
+			case <-nativeDone:
+			case <-ctx.Done():
+				log.Warn("native server shutdown timed out")
+			}
+		})
+	}
+	listenersWG.Wait()
+
+	if stopMaintenance != nil {
+		stopMaintenance()
+	}
+	if backupDone != nil {
+		close(backupDone)
+	}
+	if backupWG != nil {
+		backupWG.Wait()
 	}
 
 	log.Info("jay: stopped")
@@ -434,7 +462,7 @@ func buildAdminMux(
 	})
 
 	mux := http.NewServeMux()
-	mux.Handle("/_jay/", adminHandler)
+	mux.Handle("/_jay/", requireReadyForMutations(hc, adminHandler))
 	mux.Handle("/metrics", adminHandler.PrometheusHandler())
 	mountPprof(mux, adminHandler.RequireAdmin)
 	mux.HandleFunc(healthPath, hc.ReadinessHandler)
@@ -458,10 +486,29 @@ func buildAdminMux(
 	return adminHandler.Trace(mux, healthPath, healthLivePath, healthReadyPath), adminHandler, nil
 }
 
+// requireReadyForMutations rejects mutating admin API requests with 503
+// while startup recovery is still running (or after shutdown readiness drops),
+// keeping GET inspection, /metrics, and /health* endpoints available.
+func requireReadyForMutations(hc *HealthChecker, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+			if hc != nil && !hc.IsReady() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"startup recovery in progress"}`))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // startMaintenance starts the background jobs that keep the store honest:
 // integrity scrubbing and garbage collection.
 //
-// Returns the function that stops them, which the caller must defer.
+// Returns an idempotent function that stops them, which the caller calls on
+// shutdown (and may defer for early-exit error paths).
 func startMaintenance(
 	cfg Config, db *meta.DB, st *store.Store, log *slog.Logger, metrics *maintenance.Metrics,
 ) func() {
@@ -478,9 +525,12 @@ func startMaintenance(
 	db.SetDeletionHook(gc.NotifyDeletion)
 	gc.Start()
 
+	var once sync.Once
 	return func() {
-		gc.Stop()
-		scrubber.Stop()
+		once.Do(func() {
+			gc.Stop()
+			scrubber.Stop()
+		})
 	}
 }
 

@@ -3,6 +3,7 @@ package console
 import (
 	"crypto/subtle"
 	"net/http"
+	"strings"
 )
 
 // csrfHeader carries the per-session CSRF token on every unsafe request.
@@ -46,8 +47,21 @@ func checkFetchMetadata(r *http.Request) bool {
 	return site == "" || site == "same-origin" || site == "none"
 }
 
+// isRequestHTTPS reports whether r arrived over HTTPS. X-Forwarded-Proto is
+// only consulted when h.trustProxyHeaders is true; direct TLS always counts.
+func (h *Handler) isRequestHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !h.trustProxyHeaders {
+		return false
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
 // checkOrigin refuses an unsafe request whose Origin is not this server.
-func checkOrigin(r *http.Request) bool {
+func (h *Handler) checkOrigin(r *http.Request) bool {
 	if safeMethod(r.Method) {
 		return true
 	}
@@ -56,7 +70,7 @@ func checkOrigin(r *http.Request) bool {
 		return true
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	if h.isRequestHTTPS(r) {
 		scheme = "https"
 	}
 	return origin == scheme+"://"+r.Host
