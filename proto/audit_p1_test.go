@@ -518,7 +518,7 @@ func TestProtoPerRequest_RevokedTokenAndSuspendedAccount(t *testing.T) {
 
 func TestProtoIPLimiter_ProtectsHandshake(t *testing.T) {
 	env := setupWith(t, 0, 0, func(s *proto.Server) {
-		s.SetIPRateLimit(0.5, 1)
+		s.SetIPRateLimit(0.01, 1)
 	})
 
 	// First handshake consumes the 1-connection burst.

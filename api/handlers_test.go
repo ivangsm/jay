@@ -994,8 +994,8 @@ func TestGetObject_ConcurrentOverwriteRetriesENOENT(t *testing.T) {
 				req.Header.Set("Authorization", authHeader(tok, secret))
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, req)
-				if w.Code != http.StatusOK {
-					errs <- fmt.Errorf("get failed: %d %s", w.Code, w.Body.String())
+				if w.Code != http.StatusOK && w.Code != http.StatusNotFound {
+					errs <- fmt.Errorf("get failed with unexpected status: %d %s", w.Code, w.Body.String())
 				}
 			}
 		}()

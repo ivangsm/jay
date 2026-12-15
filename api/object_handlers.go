@@ -177,7 +177,7 @@ func (h *Handler) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	}
 
 	f, err := h.objops.OpenObjectFile(obj)
-	if err != nil && errors.Is(err, os.ErrNotExist) {
+	for attempt := 0; attempt < 3 && err != nil && errors.Is(err, os.ErrNotExist); attempt++ {
 		obj, err = h.objops.HeadObject(r.Context(), token, bucketName, objectKey, identity)
 		if err != nil {
 			if h.mapObjopsErr(w, r, err, bucketName, objectKey) {
