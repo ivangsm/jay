@@ -61,8 +61,8 @@ type CopyResult struct {
 // PutObject uploads an object. The data reader must provide exactly size bytes.
 //
 // A cancelled ctx aborts the upload and costs the connection — the reader
-// cannot be rewound, so nothing is retried — and nothing is stored: the server
-// only commits an object whose declared size arrived in full.
+// cannot be rewound, so nothing is retried. If the request may have reached
+// the server, ErrIndeterminate signals that the caller must reconcile state.
 func (c *Client) PutObject(ctx context.Context, bucket, key string, data io.Reader, size int64, opts *PutOptions) (*PutResult, error) {
 	var contentType string
 	var metadata map[string]string
@@ -86,7 +86,7 @@ func (c *Client) PutObject(ctx context.Context, bucket, key string, data io.Read
 	}
 	etag, checksum, err := proto.DecodePutResponse(respMeta)
 	if err != nil {
-		return nil, fmt.Errorf("decode put response: %w", err)
+		return nil, indeterminate(fmt.Errorf("decode put response: %w", err))
 	}
 	return &PutResult{ETag: etag, ChecksumSHA256: checksum}, nil
 }
@@ -223,7 +223,7 @@ func (c *Client) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, d
 	}
 	etag, checksum, size, lastModified, err := proto.DecodeCopyObjectResponse(respMeta)
 	if err != nil {
-		return nil, fmt.Errorf("decode copy response: %w", err)
+		return nil, indeterminate(fmt.Errorf("decode copy response: %w", err))
 	}
 	return &CopyResult{ETag: etag, ChecksumSHA256: checksum, Size: size, LastModified: lastModified}, nil
 }

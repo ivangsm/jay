@@ -36,7 +36,7 @@ func (c *Client) CreateBucket(ctx context.Context, name string) (*BucketInfo, er
 	}
 	id, n, createdAt, visibility, err := proto.DecodeBucketInfo(respMeta)
 	if err != nil {
-		return nil, fmt.Errorf("decode bucket info: %w", err)
+		return nil, indeterminate(fmt.Errorf("decode bucket info: %w", err))
 	}
 	return &BucketInfo{BucketID: id, Name: n, CreatedAt: createdAt, Visibility: visibility}, nil
 }

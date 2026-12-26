@@ -360,12 +360,18 @@ func watchCancel(ctx context.Context, nc net.Conn) (stop func()) {
 	if ctx.Done() == nil {
 		return func() {}
 	}
+	finished := make(chan struct{})
 	afterStop := context.AfterFunc(ctx, func() {
+		defer close(finished)
 		_ = nc.SetDeadline(time.Now())
 	})
-	return func() {
-		_ = afterStop()
-	}
+	// AfterFunc's stop does not wait for a callback already running. Such a
+	// callback must finish before putConn clears the deadline for the next user.
+	return sync.OnceFunc(func() {
+		if !afterStop() {
+			<-finished
+		}
+	})
 }
 
 func isTimeoutError(err error) bool {
@@ -395,14 +401,38 @@ func wrapCtx(ctx context.Context, err error) error {
 	return err
 }
 
+// ErrIndeterminate indicates that a mutation may have completed, but its
+// response was lost. Callers must reconcile state before retrying it.
+var ErrIndeterminate error = indeterminateOutcome{}
+
+type indeterminateOutcome struct{}
+
+func (indeterminateOutcome) Error() string { return "jay client: operation outcome indeterminate" }
+
+// Indeterminate lets adapters recognize uncertain writes across SDK versions.
+func (indeterminateOutcome) Indeterminate() bool { return true }
+
+var errBeforeSend = errors.New("request not sent")
+
+func readOnlyOp(op byte) bool {
+	switch op {
+	case proto.OpHeadBucket, proto.OpListBuckets, proto.OpGetObject, proto.OpHeadObject, proto.OpListObjects, proto.OpGetObjectRange, proto.OpListParts, proto.OpPing:
+		return true
+	default:
+		return false
+	}
+}
+
+func indeterminate(err error) error { return fmt.Errorf("%w: %w", ErrIndeterminate, err) }
+
 // sendAndReadMeta writes a bodyless request frame and reads the response
 // header plus metadata. On error the connection is dropped. retryable reports
-// whether the failure happened before any part of the response was consumed,
-// i.e. it is safe to replay the request on a fresh connection.
+// a transport failure that may warrant replaying a read on a fresh connection.
+// A missing reply never makes a mutation safe to replay.
 func (c *Client) sendAndReadMeta(ctx context.Context, cn *conn, op byte, meta []byte) (status byte, respMeta []byte, dataLen int64, retryable bool, err error) {
 	if err := cn.nc.SetDeadline(deadline(ctx, c.timeouts.op(0))); err != nil {
 		c.dropConn(cn)
-		return 0, nil, 0, !isTimeoutError(err), fmt.Errorf("set deadline: %w", err)
+		return 0, nil, 0, false, fmt.Errorf("%w: set deadline: %w", errBeforeSend, err)
 	}
 	stop := watchCancel(ctx, cn.nc)
 	defer stop()
@@ -436,35 +466,29 @@ func (c *Client) sendAndReadMeta(ctx context.Context, cn *conn, op byte, meta []
 	return status, respMeta, dataLen, false, nil
 }
 
-// sendWithRetry runs sendAndReadMeta and retries exactly once on a fresh
-// connection if the pooled connection failed before any response byte was
-// consumed. That failure mode is almost always the server's idle timeout
-// having closed the connection while it sat in the pool. There remains a
-// small window where the server processed the request but the connection died
-// before the response arrived; all bodyless ops here are safe to replay in
-// that case (worst case a Conflict/NotFound the caller would see anyway).
-//
-// A cancelled context is never retried: the failure was the caller's doing.
+// sendWithRetry retries safe reads on a stale pooled connection. Mutations
+// are never replayed after a request may have reached the server.
 func (c *Client) sendWithRetry(ctx context.Context, op byte, meta []byte) (cn *conn, status byte, respMeta []byte, dataLen int64, err error) {
 	cn, pooled, err := c.getConn(ctx)
 	if err != nil {
 		return nil, 0, nil, 0, err
 	}
-
 	status, respMeta, dataLen, retryable, err := c.sendAndReadMeta(ctx, cn, op, meta)
 	if err == nil {
 		return cn, status, respMeta, dataLen, nil
 	}
-	if ctx.Err() != nil {
-		return nil, 0, nil, 0, ctxError(ctx)
+	err = wrapCtx(ctx, err)
+	if !readOnlyOp(op) {
+		// Setting the deadline happens before any bytes are sent.
+		if !errors.Is(err, errBeforeSend) {
+			err = indeterminate(err)
+		}
+		return nil, 0, nil, 0, err
 	}
-	if !pooled || !retryable || isTimeoutError(err) {
-		return nil, 0, nil, 0, wrapCtx(ctx, err)
+	if ctx.Err() != nil || !pooled || !retryable || isTimeoutError(err) {
+		return nil, 0, nil, 0, err
 	}
-
-	// The connection is already dropped by sendAndReadMeta; retry on a new one.
-	c.log.Debug("jay client: replaying request on a fresh connection",
-		"addr", c.addr, "op", op, "err", err)
+	c.log.Debug("jay client: replaying read on a fresh connection", "addr", c.addr, "op", op, "err", err)
 	cn, err = c.newConn(ctx)
 	if err != nil {
 		return nil, 0, nil, 0, err
@@ -487,7 +511,11 @@ func (c *Client) doRequest(ctx context.Context, op byte, meta []byte) (status by
 	if dataLen > 0 {
 		if _, err := io.CopyN(io.Discard, cn.br, dataLen); err != nil {
 			c.dropConn(cn)
-			return status, respMeta, nil
+			readErr := wrapCtx(ctx, fmt.Errorf("read response body: %w", err))
+			if !readOnlyOp(op) {
+				readErr = indeterminate(readErr)
+			}
+			return 0, nil, readErr
 		}
 	}
 
@@ -518,34 +546,42 @@ func (c *Client) doRequestWithData(ctx context.Context, op byte, meta []byte, da
 	defer stop()
 
 	if err := proto.WriteFrame(cn.bw, op, 0, meta, data, dataLen); err != nil {
-		return c.answerBeforeBody(ctx, cn, fmt.Errorf("write request: %w", err))
+		st, m, answerErr := c.answerBeforeBody(ctx, cn, fmt.Errorf("write request: %w", err))
+		if answerErr != nil {
+			answerErr = indeterminate(answerErr)
+		}
+		return st, m, answerErr
 	}
 	if err := cn.bw.Flush(); err != nil {
-		return c.answerBeforeBody(ctx, cn, fmt.Errorf("flush request: %w", err))
+		st, m, answerErr := c.answerBeforeBody(ctx, cn, fmt.Errorf("flush request: %w", err))
+		if answerErr != nil {
+			answerErr = indeterminate(answerErr)
+		}
+		return st, m, answerErr
 	}
 
 	status, _, metaLen, respDataLen, err := proto.ReadHeader(cn.br)
 	if err != nil {
 		c.dropConn(cn)
-		return 0, nil, wrapCtx(ctx, fmt.Errorf("read response header: %w", err))
+		return 0, nil, indeterminate(wrapCtx(ctx, fmt.Errorf("read response header: %w", err)))
 	}
 
 	if metaLen > proto.MaxMetaSize {
 		c.dropConn(cn)
-		return 0, nil, fmt.Errorf("response metadata too large: %d", metaLen)
+		return 0, nil, indeterminate(fmt.Errorf("response metadata too large: %d", metaLen))
 	}
 	if metaLen > 0 {
 		respMeta = make([]byte, metaLen)
 		if _, err := io.ReadFull(cn.br, respMeta); err != nil {
 			c.dropConn(cn)
-			return 0, nil, wrapCtx(ctx, fmt.Errorf("read response meta: %w", err))
+			return 0, nil, indeterminate(wrapCtx(ctx, fmt.Errorf("read response meta: %w", err)))
 		}
 	}
 
 	if respDataLen > 0 {
 		if _, err := io.CopyN(io.Discard, cn.br, respDataLen); err != nil {
 			c.dropConn(cn)
-			return status, respMeta, nil
+			return 0, nil, indeterminate(wrapCtx(ctx, fmt.Errorf("read response body: %w", err)))
 		}
 	}
 
@@ -554,6 +590,7 @@ func (c *Client) doRequestWithData(ctx context.Context, op byte, meta []byte, da
 		return status, respMeta, nil
 	}
 
+	stop()
 	c.putConn(cn)
 	return status, respMeta, nil
 }

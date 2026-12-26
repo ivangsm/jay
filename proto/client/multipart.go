@@ -43,7 +43,7 @@ func (c *Client) CreateMultipartUpload(ctx context.Context, bucket, key string, 
 
 	uploadID, err := proto.DecodeBucket(respMeta) // uploadID encoded as a string
 	if err != nil {
-		return "", fmt.Errorf("decode create multipart response: %w", err)
+		return "", indeterminate(fmt.Errorf("decode create multipart response: %w", err))
 	}
 	return uploadID, nil
 }
@@ -64,7 +64,7 @@ func (c *Client) UploadPart(ctx context.Context, bucket, key, uploadID string, p
 
 	etag, _, err := proto.DecodePutResponse(respMeta)
 	if err != nil {
-		return "", fmt.Errorf("decode upload part response: %w", err)
+		return "", indeterminate(fmt.Errorf("decode upload part response: %w", err))
 	}
 	return etag, nil
 }
@@ -104,7 +104,7 @@ func (c *Client) CompleteMultipartUpload(ctx context.Context, bucket, key, uploa
 
 	etag, checksum, _, err := proto.DecodeCompleteMultipartResponse(respMeta)
 	if err != nil {
-		return nil, fmt.Errorf("decode complete multipart response: %w", err)
+		return nil, indeterminate(fmt.Errorf("decode complete multipart response: %w", err))
 	}
 	return &PutResult{ETag: etag, ChecksumSHA256: checksum}, nil
 }

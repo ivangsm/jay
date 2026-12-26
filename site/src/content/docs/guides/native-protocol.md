@@ -34,9 +34,10 @@ The options are functional: `WithPoolSize`, `WithTLS`, `WithLogger`,
 `WithTimeouts` and `WithS3Endpoint` (for `PresignURL`, below). Their zero
 values are the defaults the server's own limits are sized against.
 
-The client retries once if a pooled connection turns out to be dead, as long as
-nothing has been read from the response yet — and never when the context was
-what ended the request.
+Only reads can be retried automatically on stale pooled connections. A lost
+mutation response can mean the operation already completed. Check
+`errors.Is(err, client.ErrIndeterminate)` and reconcile the object or upload
+before trying again. Repeating a delete can remove a replacement object.
 
 ## Every operation takes a context
 

@@ -113,9 +113,8 @@ func (h *connHandler) handleGetObject(req *request) error {
 
 	f, err := h.objops.OpenObjectFile(obj)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// Object may have been overwritten between HeadObject and OpenObjectFile;
-			// re-resolve metadata once before reporting NoSuchKey.
+		for attempt := 0; attempt < 3 && errors.Is(err, os.ErrNotExist); attempt++ {
+			// Re-resolve metadata after a concurrent replacement.
 			obj, err = h.objops.HeadObject(context.TODO(), h.token, bucket, key, h.identity(meta.ActionObjectGet))
 			if err != nil {
 				if status, m, code, ok := mapObjopsStatus(err); ok {
@@ -127,7 +126,7 @@ func (h *connHandler) handleGetObject(req *request) error {
 		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return h.writeError(StatusNotFound, req.streamID, "object not found", "NoSuchKey")
+				return h.writeError(StatusInternal, req.streamID, "object data unavailable", "ObjectUnavailable")
 			}
 			h.log.Error("read object", "err", err, "location", obj.LocationRef)
 			return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
@@ -276,38 +275,35 @@ func (h *connHandler) handleGetObjectRange(req *request) error {
 		return h.writeError(StatusInternal, req.streamID, "internal error", "InternalError")
 	}
 
+	f, err := h.objops.OpenObjectFile(obj)
+	for attempt := 0; attempt < 3 && errors.Is(err, os.ErrNotExist); attempt++ {
+		obj, err = h.objops.HeadObject(context.TODO(), h.token, bucket, key, h.identity(meta.ActionObjectGet))
+		if err != nil {
+			if status, m, code, ok := mapObjopsStatus(err); ok {
+				return h.writeError(status, req.streamID, m, code)
+			}
+			return h.writeError(StatusInternal, req.streamID, "internal error", "InternalError")
+		}
+		f, err = h.objops.OpenObjectFile(obj)
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return h.writeError(StatusInternal, req.streamID, "object data unavailable", "ObjectUnavailable")
+		}
+		h.log.Error("read object range", "err", err, "location", obj.LocationRef)
+		return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
+	}
+	defer func() { _ = f.Close() }()
+
 	start, n, err := objops.ResolveRange(offset, length, obj.SizeBytes)
 	if err != nil {
 		status, m, code, _ := mapObjopsStatus(err)
 		return h.writeError(status, req.streamID, m, code)
 	}
-
-	f, err := h.objops.OpenObjectRange(obj, start)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			obj, err = h.objops.HeadObject(context.TODO(), h.token, bucket, key, h.identity(meta.ActionObjectGet))
-			if err != nil {
-				if status, m, code, ok := mapObjopsStatus(err); ok {
-					return h.writeError(status, req.streamID, m, code)
-				}
-				return h.writeError(StatusInternal, req.streamID, "internal error", "InternalError")
-			}
-			start, n, err = objops.ResolveRange(offset, length, obj.SizeBytes)
-			if err != nil {
-				status, m, code, _ := mapObjopsStatus(err)
-				return h.writeError(status, req.streamID, m, code)
-			}
-			f, err = h.objops.OpenObjectRange(obj, start)
-		}
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return h.writeError(StatusNotFound, req.streamID, "object not found", "NoSuchKey")
-			}
-			h.log.Error("read object range", "err", err, "location", obj.LocationRef, "offset", start)
-			return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
-		}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		h.log.Error("seek object range", "err", err, "location", obj.LocationRef, "offset", start)
+		return h.writeError(StatusInternal, req.streamID, "failed to read object", "InternalError")
 	}
-	defer func() { _ = f.Close() }()
 
 	resp, encErr := EncodeObjectInfo(
 		obj.ContentType, obj.SizeBytes,

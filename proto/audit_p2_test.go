@@ -92,7 +92,7 @@ func setupWithMetrics(t *testing.T) (*testEnv, *maintenance.Metrics) {
 	}, metrics
 }
 
-func TestGetObjectAndRange_RetryOnENOENT_MissingFileReturnsNoSuchKey(t *testing.T) {
+func TestGetObjectAndRange_RetryOnENOENT_MissingFileUnavailable(t *testing.T) {
 	env := setup(t)
 	c := dial(t, env)
 	ctx := context.Background()
@@ -121,10 +121,10 @@ func TestGetObjectAndRange_RetryOnENOENT_MissingFileReturnsNoSuchKey(t *testing.
 	}
 
 	_, err = c.GetObject(ctx, "enoent-bkt", "gone.txt")
-	requireClientErrorCode(t, err, "NoSuchKey")
+	requireClientErrorCode(t, err, "ObjectUnavailable")
 
 	_, err = c.GetObjectRange(ctx, "enoent-bkt", "gone.txt", 0, 5)
-	requireClientErrorCode(t, err, "NoSuchKey")
+	requireClientErrorCode(t, err, "ObjectUnavailable")
 
 	if err := c.Ping(ctx); err != nil {
 		t.Fatalf("connection broken after ENOENT GetObject/GetObjectRange: %v", err)

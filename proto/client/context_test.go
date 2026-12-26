@@ -21,6 +21,39 @@ import (
 
 // --- Context: cancellation and deadlines ---
 
+type delayedDeadline struct {
+	net.Conn
+	entered, release chan struct{}
+}
+
+func (c *delayedDeadline) SetDeadline(time.Time) error {
+	close(c.entered)
+	<-c.release
+	return nil
+}
+
+func TestWatchCancelStopsBeforePoolReuse(t *testing.T) {
+	nc := &delayedDeadline{entered: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	stop := watchCancel(ctx, nc)
+	cancel()
+	<-nc.entered
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		close(nc.release)
+		t.Fatal("connection could be reused while cancellation was still setting its deadline")
+	case <-time.After(20 * time.Millisecond):
+		close(nc.release)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("deadline callback finished but stop was still blocked")
+	}
+}
+
 // stallingServer completes the handshake and then never answers a frame. It
 // is what a wedged jay looks like from the client's side, and the only way
 // out of it without a context is the size-scaled deadline, 30s at minimum.

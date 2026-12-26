@@ -8,6 +8,18 @@ section here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions are [SemVer](https://semver.org/).
 
+## [1.2.0] - 2026-12-25
+
+### Fixed
+
+- Native client mutations are no longer replayed after an uncertain response. Callers can detect `client.ErrIndeterminate` and reconcile state before retrying.
+- Cancellation waits for socket deadline callbacks before pooled connections are reused.
+- Native reads retry metadata after concurrent replacements and report `ObjectUnavailable` when metadata exists but its data file cannot be opened. Range reads validate the opened generation.
+
+### Upgrade notes
+
+- No storage migration is required. Clients using older SDK builds retain their previous retry behavior until rebuilt with this release.
+
 ## [1.1.1] - 2026-12-15
 
 ### Fixed
@@ -470,7 +482,8 @@ the handshake, which carries the token secret, stops travelling in the clear.
 - If you set `JAY_BACKUP_DIR`, rename it to `JAY_METADATA_BACKUP_DIR` at your
   convenience; the old name keeps working.
 
-[Unreleased]: https://github.com/ivangsm/jay/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/ivangsm/jay/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/ivangsm/jay/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/ivangsm/jay/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/ivangsm/jay/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/ivangsm/jay/compare/v1.0.1...v1.0.2

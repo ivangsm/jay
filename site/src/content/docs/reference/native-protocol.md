@@ -275,6 +275,7 @@ These codes are part of v1. A client may branch on them:
 | `InvalidRange` | Bad request | The range does not intersect the object (HTTP 416) |
 | `NoSuchBucket` | Not found | — |
 | `NoSuchKey` | Not found | — |
+| `ObjectUnavailable` | Internal | Metadata still exists but the file could not be opened after rechecking the current generation. Retry later. |
 | `NoSuchUpload` | Not found | Unknown or expired multipart upload |
 | `RateLimitExceeded` | Bad request | **Retryable.** The only retryable `0x03`. May close the connection — see [Refusing a frame](#refusing-a-frame-without-reading-it) |
 | `UnknownOp` | Bad request | Opcode this server does not implement |
@@ -444,10 +445,11 @@ the common race — client sends on a connection the server just reaped — stay
 rare instead of becoming the normal path. A client that raises its idle window
 above the server's timeout is choosing to hit that race on every quiet period.
 
-It cannot be eliminated, only made rare, so the client also **retries once** on
-a pooled connection that failed before any response byte was read. Requests
-with a body are excluded: the reader may be partially consumed and cannot be
-rewound.
+The client can retry a read once on a fresh connection after a transport
+failure on a pooled connection. It never automatically replays a mutation.
+If a write might have reached the server and the acknowledgement was lost,
+the Go client wraps both `client.ErrIndeterminate` and the original error.
+Inspect stored state before attempting a new write.
 
 Both ends use 64 KiB buffered readers and writers. Rate limiting is per token
 ID, shared across that token's connections.
